@@ -1,12 +1,71 @@
+# Environment variables and secrets
 .env
-.venv/
-__pycache__/
-*.pyc
-*.db
+.env.*
+!.env.example
 credentials.json
+client_secret*.json
 token.json
-.pytest_cache/
+token.pickle
+secrets.toml
 
-data/*.db
-data/*.db-wal
-data/*.db-shm
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Databases and local application data
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+data/
+
+# Testing and coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.hypothesis/
+
+# Linting and type checking
+.ruff_cache/
+.mypy_cache/
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+
+# Generated evaluation results
+evals/results/
+evals/artifacts/
+
+# IDE and editor configurations
+.idea/
+.vscode/
+*.swp
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Local AI coding agent settings
+.claude/settings.local.json
+
+agent_master_prompt.md
+implementation_plan.md
+
+.github/
+
+/docs/

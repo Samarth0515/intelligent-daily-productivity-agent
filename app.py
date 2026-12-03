@@ -1,336 +1,368 @@
+"""Streamlit UI for the Intelligent Daily Productivity Agent (Phase 3)."""
+
+from __future__ import annotations
+
+from uuid import uuid4
 
 import streamlit as st
 
-from datetime import date
-
 from agent import ProductivityAgent
-
-from database.connection import initialize_database
-
-from repositories.task_repository import TaskRepository
-from repositories.schedule_repository import ScheduleRepository
-
-from services.schedule_service import ScheduleService
-from services.scheduling_engine import SchedulingEngine
-
+from core.errors import AppError
+from core.factory import create_app_services
+from core.logging_utils import get_logger, log_event
 from models.schedule import ScheduleStatus
+from utils.time_parser import format_time_12h
+
+_LOGGER = get_logger("productivity_agent.app")
 
 
-# ----------------------------------------
-# Page configuration
-# ----------------------------------------
+def _format_minutes_summary(total_minutes: int) -> str:
+    hours, mins = divmod(total_minutes, 60)
+    return f"{hours}h {mins:02d}m ({total_minutes} min)"
+
 
 st.set_page_config(
     page_title="Daily Productivity Agent",
     page_icon="📅",
-    layout="wide"
+    layout="wide",
 )
 
-initialize_database()
-
+services = create_app_services()
+clock = services.clock
+today = clock.today()
 
 # ----------------------------------------
-# Session state
+# Session state initialization & rollover
 # ----------------------------------------
+
+if "session_date" not in st.session_state:
+    st.session_state.session_date = today
+
+if st.session_state.session_date != today:
+    st.session_state.session_date = today
+    st.session_state.agent = ProductivityAgent(
+        task_service=services.task_service,
+        schedule_service=services.schedule_service,
+        clock=clock,
+    )
+    st.session_state.chat_history = []
+    st.session_state.last_retryable_turn = None
 
 if "agent" not in st.session_state:
-    st.session_state.agent = ProductivityAgent()
+    st.session_state.agent = ProductivityAgent(
+        task_service=services.task_service,
+        schedule_service=services.schedule_service,
+        clock=clock,
+    )
 
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
-
-# ----------------------------------------
-# Application services
-# ----------------------------------------
-
-task_repository = TaskRepository()
-
-schedule_service = ScheduleService(
-    repository=ScheduleRepository(),
-    engine=SchedulingEngine()
-)
-
+if "last_retryable_turn" not in st.session_state:
+    st.session_state.last_retryable_turn = None
 
 # ----------------------------------------
 # Sidebar
 # ----------------------------------------
 
 with st.sidebar:
-
     st.title("Productivity Agent")
-
-    st.caption("Project 01 — Phase 3")
-
-    st.write(
-        date.today().strftime("%A, %d %B %Y")
-    )
-
+    st.caption(f"Phase 3 · {clock.timezone_name}")
+    st.write(today.strftime("%A, %d %B %Y"))
     st.divider()
 
-    if st.button(
-        "New conversation",
-        use_container_width=True
-    ):
-
-        st.session_state.agent = ProductivityAgent()
+    if st.button("New conversation", width="stretch"):
+        st.session_state.agent.reset_conversation()
         st.session_state.chat_history = []
-
+        st.session_state.last_retryable_turn = None
         st.rerun()
 
     st.caption(
-        "Starting a new conversation does not "
-        "delete your stored tasks or schedule."
+        "Starting a new conversation clears chat working memory "
+        "without deleting your saved tasks, window, or schedule."
     )
 
-
 # ----------------------------------------
-# Main heading
+# Header
 # ----------------------------------------
 
 st.title("📅 Intelligent Daily Productivity Agent")
-
 st.caption(
-    "Plan your day, manage tasks and build "
-    "your daily schedule using AI."
+    "Plan your day, capture exact preferences, and review your deterministic daily schedule."
 )
 
-
-# ----------------------------------------
-# Two-column layout
-# ----------------------------------------
-
-chat_column, dashboard_column = st.columns(
-    [1.1, 1]
-)
-
+chat_column, dashboard_column = st.columns([1.1, 1])
 
 # ----------------------------------------
 # Chat interface
 # ----------------------------------------
 
 with chat_column:
-
     st.subheader("AI Assistant")
-
     chat_container = st.container(height=500)
 
     with chat_container:
-
         if not st.session_state.chat_history:
-
             with st.chat_message("assistant"):
-
                 st.write(
-                    "Hello! Tell me what you want "
-                    "to accomplish today."
+                    "Hello! Tell me your tasks for today, their durations, "
+                    "and any exact start times you want."
                 )
 
         for message in st.session_state.chat_history:
-
             with st.chat_message(message["role"]):
-
                 st.markdown(message["content"])
 
+    retry_payload = st.session_state.last_retryable_turn
+    if retry_payload is not None:
+        if st.button("Retry last request", key="retry_last_turn", width="content"):
+            turn_id = retry_payload["turn_id"]
+            retry_input = retry_payload["user_input"]
+            try:
+                response = st.session_state.agent.run(
+                    retry_input, turn_id=turn_id
+                )
+                last_exec = st.session_state.agent.last_execution
+                last_outcome = st.session_state.agent.planning_session.state.last_outcome
+                if last_outcome and not last_outcome.get("success", True):
+                    is_retryable_code = last_outcome.get("code") in {
+                        "RATE_LIMIT",
+                        "API_CONNECTION_ERROR",
+                        "DB_BUSY",
+                    }
+                    if not is_retryable_code:
+                        st.session_state.last_retryable_turn = None
+                else:
+                    st.session_state.last_retryable_turn = None
+            except AppError as exc:
+                corr_id = turn_id[:8]
+                log_event(_LOGGER, "ui_retry_app_error", correlation_id=corr_id, code=exc.code.value)
+                response = f"{exc.message} (Ref: `{corr_id}`)"
+            except Exception as exc:
+                corr_id = turn_id[:8]
+                log_event(_LOGGER, "ui_retry_unexpected_error", correlation_id=corr_id, error_type=type(exc).__name__)
+                response = f"An unexpected error occurred while retrying. (Ref: `{corr_id}`)"
 
-    user_input = st.chat_input(
-        "Tell me your tasks or scheduling preferences..."
-    )
+            st.session_state.chat_history.append(
+                {"role": "assistant", "content": response}
+            )
+            st.rerun()
+
+    user_input = st.chat_input("Tell me your tasks or scheduling preferences...")
 
     if user_input:
-
-        st.session_state.chat_history.append({
-            "role": "user",
-            "content": user_input
-        })
+        turn_id = str(uuid4())
+        st.session_state.chat_history.append({"role": "user", "content": user_input})
 
         with chat_container:
-
             with st.chat_message("user"):
                 st.markdown(user_input)
 
             with st.chat_message("assistant"):
-
                 with st.spinner("Agent is working..."):
-
                     try:
-
                         response = st.session_state.agent.run(
-                            user_input
+                            user_input, turn_id=turn_id
                         )
-
-                    except Exception:
-
+                        last_outcome = (
+                            st.session_state.agent.planning_session.state.last_outcome
+                        )
+                        if (
+                            last_outcome
+                            and not last_outcome.get("success", True)
+                            and last_outcome.get("code")
+                            in {"RATE_LIMIT", "API_CONNECTION_ERROR", "DB_BUSY"}
+                        ):
+                            st.session_state.last_retryable_turn = {
+                                "turn_id": turn_id,
+                                "user_input": user_input,
+                            }
+                        else:
+                            st.session_state.last_retryable_turn = None
+                    except AppError as exc:
+                        corr_id = turn_id[:8]
+                        log_event(
+                            _LOGGER,
+                            "ui_agent_app_error",
+                            correlation_id=corr_id,
+                            code=exc.code.value,
+                        )
+                        response = f"{exc.message} (Ref: `{corr_id}`)"
+                        if exc.retryable:
+                            st.session_state.last_retryable_turn = {
+                                "turn_id": turn_id,
+                                "user_input": user_input,
+                            }
+                    except Exception as exc:
+                        corr_id = turn_id[:8]
+                        log_event(
+                            _LOGGER,
+                            "ui_agent_unexpected_error",
+                            correlation_id=corr_id,
+                            error_type=type(exc).__name__,
+                        )
                         response = (
-                            "The agent encountered an error. "
-                            "Check the API connection and "
-                            "current task state before retrying."
+                            "The assistant encountered an unexpected error. "
+                            f"Please try again. (Ref: `{corr_id}`)"
                         )
 
                 st.markdown(response)
 
-        st.session_state.chat_history.append({
-            "role": "assistant",
-            "content": response
-        })
-
+        st.session_state.chat_history.append({"role": "assistant", "content": response})
 
 # ----------------------------------------
-# Dashboard
-# Read AFTER processing the agent request
+# Dashboard (Read AFTER agent turn)
 # ----------------------------------------
 
 with dashboard_column:
+    tasks = services.task_service.get_tasks()
+    schedule = services.schedule_service.get_schedule()
+    planning_window = services.schedule_service.get_planning_window()
 
-    tasks = task_repository.get_by_date(
-        date.today()
-    )
-
-    schedule = schedule_service.get_schedule()
-
-    total_minutes = sum(
-        task.duration_minutes
-        for task in tasks
-    )
+    total_minutes = sum(task.duration_minutes for task in tasks)
 
     st.subheader("Today's overview")
 
     metric1, metric2, metric3 = st.columns(3)
-
-    metric1.metric(
-        "Tasks",
-        len(tasks)
-    )
-
-    metric2.metric(
-        "Planned hours",
-        f"{total_minutes / 60:.1f}"
-    )
-
+    metric1.metric("Tasks", len(tasks))
+    metric2.metric("Planned time", _format_minutes_summary(total_minutes))
     metric3.metric(
         "Schedule",
-        schedule.status.value.title()
-        if schedule else "Not created"
+        schedule.status.value.title() if schedule else "Not created",
     )
 
-    task_tab, schedule_tab = st.tabs([
-        "Task list",
-        "Daily schedule"
-    ])
+    if planning_window and planning_window.start_time and planning_window.end_time:
+        st.caption(
+            f"Saved planning window: "
+            f"{format_time_12h(planning_window.start_time)} – "
+            f"{format_time_12h(planning_window.end_time)}"
+        )
 
-
-    # ------------------------------------
-    # Task list
-    # ------------------------------------
+    task_tab, schedule_tab = st.tabs(["Task list", "Daily schedule"])
 
     with task_tab:
-
         if not tasks:
-
-            st.info(
-                "No tasks added yet."
-            )
-
+            st.info("No tasks added yet.")
         else:
-
             task_rows = [
                 {
                     "Task": task.name,
                     "Duration (min)": task.duration_minutes,
-                    "Status": task.status.value
+                    "Preferred Time": (
+                        format_time_12h(task.preferred_start_time)
+                        if task.preferred_start_time is not None
+                        else "Flexible"
+                    ),
+                    "Status": task.status.value,
                 }
                 for task in tasks
             ]
-
             st.dataframe(
                 task_rows,
                 hide_index=True,
-                use_container_width=True
+                width="stretch",
             )
-
-
-    # ------------------------------------
-    # Schedule visualization
-    # ------------------------------------
 
     with schedule_tab:
-
         if schedule is None:
-
             st.info(
-                "Ask the agent to create your daily schedule."
+                "No active draft schedule. Ask the assistant to build your daily schedule"
+                + (
+                    " (any previous draft was cleared when tasks changed)."
+                    if tasks and planning_window
+                    else "."
+                )
             )
-
         else:
-
             st.write(
-                f"**Available time:** "
-                f"{schedule.start_time.strftime('%I:%M %p')} "
-                f"– "
-                f"{schedule.end_time.strftime('%I:%M %p')}"
+                f"**Available window:** "
+                f"{format_time_12h(schedule.start_time)} – "
+                f"{format_time_12h(schedule.end_time)} · "
+                f"**Free time:** {schedule.free_minutes} min"
             )
 
             if schedule.status == ScheduleStatus.DRAFT:
+                if schedule.legacy_unverified:
+                    st.error(
+                        "Legacy unverified draft: please regenerate your schedule "
+                        "with explicit task preferences before confirming."
+                    )
+                else:
+                    st.warning("Draft schedule — review carefully before confirming.")
 
-                st.warning(
-                    "Draft schedule — review before confirming."
-                )
-
+                now_local_t = clock.local_time()
+                past_tasks = [
+                    item
+                    for item in schedule.tasks
+                    if item.start_time < now_local_t
+                ]
+                if past_tasks:
+                    st.info(
+                        f"{len(past_tasks)} task(s) in this draft start before the current time "
+                        f"({format_time_12h(now_local_t)}). Phase 3 allows reviewing earlier slots "
+                        "and does not schedule retroactive reminders."
+                    )
+            elif schedule.status == ScheduleStatus.CONFIRMED:
+                st.success("Schedule confirmed and locked.")
             else:
+                st.info("This day's schedule has ended and is locked.")
 
-                st.success(
-                    "Schedule confirmed and locked."
-                )
-
-            for task in schedule.tasks:
-
-                with st.container(border=True):
-
-                    st.markdown(
-                        f"**{task.task_name}**"
-                    )
-
-                    start = task.start_time.strftime(
-                        "%I:%M %p"
-                    )
-
-                    end = task.end_time.strftime(
-                        "%I:%M %p"
-                    )
-
-                    st.write(f"{start} – {end}")
-
-                    st.caption(
-                        f"{task.duration_minutes} minutes"
-                        + (
-                            " · Preferred slot"
-                            if task.is_preferred
-                            else " · Automatically allocated"
+            schedule_list_container = st.container(height=420)
+            with schedule_list_container:
+                for item in schedule.tasks:
+                    with st.container(border=True):
+                        st.markdown(f"**{item.task_name}**")
+                        st.write(
+                            f"{format_time_12h(item.start_time)} – {format_time_12h(item.end_time)}"
                         )
-                    )
+                        st.caption(
+                            f"{item.duration_minutes} minutes"
+                            + (
+                                " · Preferred slot"
+                                if item.is_preferred
+                                else " · Automatically allocated"
+                            )
+                        )
 
             if schedule.status == ScheduleStatus.DRAFT:
-
                 st.caption(
-                    "Once confirmed, tasks and schedule "
-                    "times cannot be modified."
+                    "Once confirmed, tasks and schedule times cannot be modified."
                 )
+                rendered_id = schedule.id
+                rendered_date = schedule.schedule_date
 
                 if st.button(
                     "Confirm Schedule",
                     type="primary",
-                    width='content',
-                    key=f"confirm_{schedule.id}"
+                    width="content",
+                    disabled=schedule.legacy_unverified,
+                    key=f"confirm_{rendered_id}",
                 ):
-
                     try:
-
-                        schedule_service.confirm_schedule(
-                            schedule.id
+                        confirmed, already_confirmed = (
+                            services.schedule_service.confirm_schedule(
+                                rendered_id,
+                                expected_date=rendered_date,
+                            )
                         )
-
+                        if already_confirmed:
+                            st.info("This schedule was already confirmed.")
                         st.rerun()
-
-                    except ValueError as exc:
-
-                        st.error(str(exc))
+                    except AppError as exc:
+                        corr_id = str(uuid4())[:8]
+                        log_event(
+                            _LOGGER,
+                            "ui_confirm_failed",
+                            correlation_id=corr_id,
+                            code=exc.code.value,
+                        )
+                        st.error(f"{exc.message} (Ref: {corr_id})")
+                    except Exception as exc:
+                        corr_id = str(uuid4())[:8]
+                        log_event(
+                            _LOGGER,
+                            "ui_confirm_unexpected",
+                            correlation_id=corr_id,
+                            error_type=type(exc).__name__,
+                        )
+                        st.error(f"Could not confirm schedule. (Ref: {corr_id})")
