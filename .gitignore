@@ -27,7 +27,10 @@ dist/
 *.sqlite-*
 *.sqlite3
 *.sqlite3-*
+*.bak
 data/
+backups/
+mailbox_dumps/
 
 # Testing and coverage artifacts
 .pytest_cache/

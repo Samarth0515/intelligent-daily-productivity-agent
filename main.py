@@ -60,24 +60,110 @@ def handle_confirm_command(services: AppServices, arg: str = "") -> str:
     if schedule is None:
         return "No draft schedule exists for today."
 
-    target_id = arg.strip()
+    tokens = arg.strip().split()
+    enroll_flag: bool | None = None
+    id_tokens: list[str] = []
+    for tok in tokens:
+        if tok == "--enroll":
+            enroll_flag = True
+        elif tok == "--no-enroll":
+            enroll_flag = False
+        else:
+            id_tokens.append(tok)
+
+    target_id = " ".join(id_tokens).strip()
     if not target_id:
         _print_schedule(services)
         if schedule.status != ScheduleStatus.DRAFT:
             return f"Schedule {schedule.id} is already {schedule.status.value}."
         if schedule.legacy_unverified:
             return "Cannot confirm legacy unverified draft. Regenerate it first."
-        answer = input(f"Confirm reviewed schedule {schedule.id}? [y/N]: ").strip().lower()
+        auto_note = (
+            " and enroll in reminder automation"
+            if (
+                enroll_flag is True
+                or (
+                    enroll_flag is None
+                    and services.automation_service.should_auto_enroll_on_confirm()
+                )
+            )
+            else ""
+        )
+        answer = (
+            input(f"Confirm reviewed schedule {schedule.id}{auto_note}? [y/N]: ")
+            .strip()
+            .lower()
+        )
         if answer not in {"y", "yes"}:
             return "Confirmation cancelled."
         target_id = schedule.id
 
     confirmed, already_confirmed = services.schedule_service.confirm_schedule(
-        target_id, expected_date=schedule.schedule_date
+        target_id,
+        expected_date=schedule.schedule_date,
+        enroll_automation=enroll_flag,
+    )
+    day = services.automation_repository.get_day_by_schedule_id(confirmed.id)
+    enroll_suffix = (
+        f" Automation active ({day.transport_mode.value}, level {day.feature_level})."
+        if day is not None
+        else " Automation not enrolled."
     )
     if already_confirmed:
-        return f"Schedule {confirmed.id} was already confirmed."
-    return f"Schedule {confirmed.id} confirmed and locked."
+        return f"Schedule {confirmed.id} was already confirmed.{enroll_suffix}"
+    return f"Schedule {confirmed.id} confirmed and locked.{enroll_suffix}"
+
+
+def handle_activate_command(services: AppServices) -> str:
+    day, created = services.automation_service.activate_confirmed_today()
+    if not created:
+        return (
+            f"Today's schedule is already enrolled in automation "
+            f"({day.transport_mode.value}, level {day.feature_level})."
+        )
+    return (
+        f"Activated reminder automation for {day.local_date.isoformat()} "
+        f"({day.transport_mode.value}, level {day.feature_level})."
+    )
+
+
+def _print_automation_status(services: AppServices) -> None:
+    overview = services.automation_service.get_today_overview()
+    settings = overview["settings"]
+    day = overview["day"]
+    health = overview["health"]
+    outbox = overview["outbox"]
+
+    print(
+        f"\nAutomation Status: enabled={settings.automation_enabled}, "
+        f"transport={settings.mail_transport}, level={settings.feature_level}"
+    )
+    print(f"Gmail Auth: [{overview['gmail_auth']['code']}] {overview['gmail_auth']['message']}")
+    if day is None:
+        print("Today Enrollment: not enrolled")
+    else:
+        print(
+            f"Today Enrollment: {day.enrollment_status.value} "
+            f"(transport={day.transport_mode.value}, marker={day.correlation_marker}, "
+            f"frozen_at={day.frozen_at})"
+        )
+    if health is None:
+        print("Worker Health: no ticks recorded yet (run `python -m worker`).")
+    else:
+        print(
+            f"Worker Health: {health.worker_status.value}, ticks={health.ticks_total}, "
+            f"sent={health.emails_sent_total}, skipped={health.emails_skipped_total}, "
+            f"failed={health.emails_failed_total}"
+        )
+    if outbox:
+        print(f"Outbox ({len(outbox)}):")
+        for item in outbox:
+            print(
+                f"  - {item.mail_kind.value} [{item.state.value}] "
+                f"attempts={item.attempts} err={item.last_error_code or '-'}"
+            )
+    for msg in overview["mismatches"]:
+        print(f"WARNING: {msg}")
 
 
 def main() -> None:
@@ -88,10 +174,13 @@ def main() -> None:
         clock=services.clock,
     )
 
-    print("=" * 55)
-    print("Intelligent Daily Productivity Agent (Phase 3 CLI)")
-    print("Commands: 'tasks', 'schedule', 'confirm [id]', 'new', 'retry', 'exit'")
-    print("=" * 55)
+    print("=" * 60)
+    print("Intelligent Daily Productivity Agent (Phase 4 CLI)")
+    print(
+        "Commands: 'tasks', 'schedule', 'confirm [id]', 'activate', "
+        "'automation', 'new', 'retry', 'exit'"
+    )
+    print("=" * 60)
 
     last_retryable: dict | None = None
 
@@ -126,6 +215,15 @@ def main() -> None:
                 print(f"Agent: {handle_confirm_command(services, arg)}")
             except AppError as exc:
                 print(f"Agent: {exc.message}")
+            continue
+        if lowered == "activate":
+            try:
+                print(f"Agent: {handle_activate_command(services)}")
+            except AppError as exc:
+                print(f"Agent: {exc.message}")
+            continue
+        if lowered == "automation":
+            _print_automation_status(services)
             continue
 
         if lowered == "retry":

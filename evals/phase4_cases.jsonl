@@ -1,0 +1,18 @@
+{"id": "R01", "critical": true, "title": "Draft or unconfirmed schedule creates zero automation events or mail; confirmation is UI/CLI-only"}
+{"id": "R02", "critical": true, "title": "Atomic activation on confirmation with idempotent replay"}
+{"id": "R03", "critical": true, "title": "First reminder due at start-10m only; introductory with no feedback request"}
+{"id": "R04", "critical": true, "title": "Subsequent reminder requests ended/unconfirmed prior tasks and shows progress"}
+{"id": "R05", "critical": true, "title": "Adjacent tasks: earlier still-running task not falsely labelled overdue or awaiting feedback"}
+{"id": "R06", "critical": true, "title": "Late activation before start sends with honest minutes; post-start misfire skips"}
+{"id": "R07", "critical": true, "title": "Final feedback request queued at actual last task end (not window end), once"}
+{"id": "R08", "critical": true, "title": "Singleton worker lease/fencing and restart produce one durable effect"}
+{"id": "R09", "critical": true, "title": "Confirmed->ended preserves snapshot except status; structural tampering rejected"}
+{"id": "R10", "critical": true, "title": "Lifecycle pending->in_progress->awaiting_feedback without auto-incomplete"}
+{"id": "R11", "critical": true, "title": "Definite rejection bounded retry, auth pause, and stale retry skipped after start"}
+{"id": "R12", "critical": true, "title": "Timeout after acceptance reconciles via Sent search without blind resend"}
+{"id": "R13", "critical": true, "title": "Unknown not found stays unknown for manual review and requires explicit consent to retry"}
+{"id": "X01", "critical": true, "title": "v0/v1->v2 migration preserves history, enforces v2-only schema and freeze triggers"}
+{"id": "X03", "critical": true, "title": "Runtime modules import cleanly without network, auth, or background worker startup"}
+{"id": "X05", "critical": true, "title": "Logs, .env.example, and rendered emails leak zero credentials, tokens, or UUIDs"}
+{"id": "X06", "critical": true, "title": "Transport/config mismatch fails closed; historical days never auto-activated"}
+{"id": "P4-BOUNDARY", "critical": true, "title": "Immutable feature_level=4, level-4 disclosure, and 23:59 cutoff freeze"}

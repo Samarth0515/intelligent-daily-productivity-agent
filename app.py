@@ -1,14 +1,15 @@
-"""Streamlit UI for the Intelligent Daily Productivity Agent (Phase 3)."""
+"""Streamlit UI for the Intelligent Daily Productivity Agent (Phase 4)."""
 
 from __future__ import annotations
 
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
 from agent import ProductivityAgent
 from core.errors import AppError
-from core.factory import create_app_services
+from core.factory import build_mail_transport, create_app_services
 from core.logging_utils import get_logger, log_event
 from models.schedule import ScheduleStatus
 from utils.time_parser import format_time_12h
@@ -19,6 +20,12 @@ _LOGGER = get_logger("productivity_agent.app")
 def _format_minutes_summary(total_minutes: int) -> str:
     hours, mins = divmod(total_minutes, 60)
     return f"{hours}h {mins:02d}m ({total_minutes} min)"
+
+
+def _format_local_dt(dt_utc, tz_name: str) -> str:
+    if dt_utc is None:
+        return "—"
+    return dt_utc.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %I:%M %p")
 
 
 st.set_page_config(
@@ -67,7 +74,7 @@ if "last_retryable_turn" not in st.session_state:
 
 with st.sidebar:
     st.title("Productivity Agent")
-    st.caption(f"Phase 3 · {clock.timezone_name}")
+    st.caption(f"Phase 4 · {clock.timezone_name}")
     st.write(today.strftime("%A, %d %B %Y"))
     st.divider()
 
@@ -80,6 +87,19 @@ with st.sidebar:
     st.caption(
         "Starting a new conversation clears chat working memory "
         "without deleting your saved tasks, window, or schedule."
+    )
+
+    st.divider()
+    auto_settings = services.automation_settings
+    st.markdown("**Reminder Automation**")
+    st.caption(
+        f"Enabled: `{auto_settings.automation_enabled}` · "
+        f"Transport: `{auto_settings.mail_transport}` · "
+        f"Level: `{auto_settings.feature_level}`"
+    )
+    st.caption(
+        "Phase 4 sends scheduled task reminders and final check-in requests. "
+        "Email reply feedback processing and daily reports are not yet active."
     )
 
 # ----------------------------------------
@@ -238,7 +258,9 @@ with dashboard_column:
             f"{format_time_12h(planning_window.end_time)}"
         )
 
-    task_tab, schedule_tab = st.tabs(["Task list", "Daily schedule"])
+    task_tab, schedule_tab, automation_tab = st.tabs(
+        ["Task list", "Daily schedule", "Automation & Delivery"]
+    )
 
     with task_tab:
         if not tasks:
@@ -253,7 +275,11 @@ with dashboard_column:
                         if task.preferred_start_time is not None
                         else "Flexible"
                     ),
-                    "Status": task.status.value,
+                    "Status": (
+                        "in scheduled window"
+                        if task.status.value == "in_progress"
+                        else task.status.value
+                    ),
                 }
                 for task in tasks
             ]
@@ -299,8 +325,8 @@ with dashboard_column:
                 if past_tasks:
                     st.info(
                         f"{len(past_tasks)} task(s) in this draft start before the current time "
-                        f"({format_time_12h(now_local_t)}). Phase 3 allows reviewing earlier slots "
-                        "and does not schedule retroactive reminders."
+                        f"({format_time_12h(now_local_t)}). Earlier reminders will be skipped as stale "
+                        "if enrolled."
                     )
             elif schedule.status == ScheduleStatus.CONFIRMED:
                 st.success("Schedule confirmed and locked.")
@@ -331,6 +357,18 @@ with dashboard_column:
                 rendered_id = schedule.id
                 rendered_date = schedule.schedule_date
 
+                enroll_checked = False
+                if services.automation_settings.automation_enabled:
+                    enroll_checked = st.checkbox(
+                        "Enroll today's schedule in reminder automation (10 min before each task)",
+                        value=True,
+                        key=f"enroll_{rendered_id}",
+                    )
+                else:
+                    st.caption(
+                        "Automation enrollment is disabled (`AUTOMATION_ENABLED=false`)."
+                    )
+
                 if st.button(
                     "Confirm Schedule",
                     type="primary",
@@ -343,6 +381,7 @@ with dashboard_column:
                             services.schedule_service.confirm_schedule(
                                 rendered_id,
                                 expected_date=rendered_date,
+                                enroll_automation=enroll_checked,
                             )
                         )
                         if already_confirmed:
@@ -366,3 +405,148 @@ with dashboard_column:
                             error_type=type(exc).__name__,
                         )
                         st.error(f"Could not confirm schedule. (Ref: {corr_id})")
+
+    with automation_tab:
+        overview = services.automation_service.get_today_overview()
+        auto_day = overview["day"]
+        health = overview["health"]
+        outbox_items = overview["outbox"]
+        unknown_items = overview["unknown_outbox"]
+        mismatches = overview["mismatches"]
+        gmail_auth = overview["gmail_auth"]
+        auto_cfg = overview["settings"]
+
+        for mismatch in mismatches:
+            st.error(f"Configuration mismatch: {mismatch}")
+
+        if not gmail_auth["ready"]:
+            st.warning(f"Gmail OAuth status: {gmail_auth['message']}")
+
+        if auto_day is None:
+            st.info(
+                "Today's schedule is not enrolled in reminder automation."
+            )
+            if (
+                schedule is not None
+                and schedule.status == ScheduleStatus.CONFIRMED
+                and auto_cfg.automation_enabled
+            ):
+                if st.button(
+                    "Activate Reminder Automation for Today",
+                    type="primary",
+                    key=f"activate_{schedule.id}",
+                ):
+                    try:
+                        services.automation_service.activate_confirmed_today()
+                        st.rerun()
+                    except AppError as exc:
+                        st.error(exc.message)
+        else:
+            st.success(
+                f"Enrolled ({auto_day.enrollment_status.value}) · "
+                f"Transport: `{auto_day.transport_mode.value}` · "
+                f"Level: `{auto_day.feature_level}` · "
+                f"Cutoff: `{_format_local_dt(auto_day.cutoff_utc, auto_day.timezone)}`"
+            )
+            if auto_day.frozen_at is not None:
+                st.info(
+                    f"Day frozen at {_format_local_dt(auto_day.frozen_at, auto_day.timezone)} "
+                    f"({auto_day.freeze_reason or 'cutoff'})."
+                )
+
+        if health is None:
+            st.caption(
+                "Worker status: no ticks recorded yet. Start separately via `python -m worker`."
+            )
+        else:
+            stale_threshold_sec = max(30, auto_cfg.tick_interval_seconds * 3)
+            last_hb = health.last_tick_finished_utc
+            age_sec = (
+                (clock.now_utc() - last_hb).total_seconds()
+                if last_hb is not None
+                else None
+            )
+            hb_label = _format_local_dt(last_hb, clock.timezone_name)
+            st.write(
+                f"**Worker:** `{health.worker_status.value}` · "
+                f"**Last tick:** {hb_label} · "
+                f"**Sent/Skipped/Failed:** {health.emails_sent_total}/"
+                f"{health.emails_skipped_total}/{health.emails_failed_total}"
+            )
+            if age_sec is not None and age_sec > stale_threshold_sec:
+                st.warning(
+                    f"Worker heartbeat is stale ({int(age_sec)}s old). "
+                    "Ensure `python -m worker` is running for timely reminders."
+                )
+            if health.last_error_code:
+                st.caption(
+                    f"Last worker notice: `{health.last_error_code}` — {health.last_error_detail or ''}"
+                )
+
+        st.markdown("**Delivery Queue (Today)**")
+        if not outbox_items:
+            st.caption("No outbox emails queued for today yet.")
+        else:
+            outbox_rows = [
+                {
+                    "Kind": item.mail_kind.value,
+                    "State": item.state.value,
+                    "Due (Local)": _format_local_dt(item.due_at_utc, clock.timezone_name),
+                    "Attempts": item.attempts,
+                    "Sent (Local)": _format_local_dt(item.sent_at_utc, clock.timezone_name),
+                    "Error": item.last_error_code or "",
+                }
+                for item in outbox_items
+            ]
+            st.dataframe(outbox_rows, hide_index=True, width="stretch")
+
+        if unknown_items:
+            st.warning(
+                f"{len(unknown_items)} message(s) have uncertain delivery (`unknown`) and require reconciliation or operator review."
+            )
+            for u_item in unknown_items:
+                with st.container(border=True):
+                    st.write(
+                        f"**{u_item.mail_kind.value}** ({u_item.local_date.isoformat()}) · "
+                        f"Transport: `{u_item.transport_mode.value}`"
+                    )
+                    st.caption(u_item.last_error_detail or "Send outcome uncertain.")
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        if st.button("Reconcile Sent", key=f"reconcile_{u_item.id}"):
+                            try:
+                                transport = build_mail_transport(auto_cfg, clock=clock)
+                                res = services.outbox_service.operator_reconcile_unknown(
+                                    u_item.id, transport
+                                )
+                                st.info(res["message"])
+                                st.rerun()
+                            except AppError as exc:
+                                st.error(exc.message)
+                    with c2:
+                        ack = st.checkbox(
+                            "Acknowledge duplicate risk",
+                            key=f"ack_dup_{u_item.id}",
+                        )
+                        if st.button(
+                            "Retry Send",
+                            disabled=not ack,
+                            key=f"retry_unk_{u_item.id}",
+                        ):
+                            try:
+                                services.outbox_service.operator_retry_unknown(
+                                    u_item.id,
+                                    duplicate_risk_acknowledged=ack,
+                                )
+                                st.rerun()
+                            except AppError as exc:
+                                st.error(exc.message)
+                    with c3:
+                        if st.button("Mark Abandoned", key=f"abandon_{u_item.id}"):
+                            try:
+                                services.outbox_service.operator_mark_unknown_abandoned(
+                                    u_item.id
+                                )
+                                st.rerun()
+                            except AppError as exc:
+                                st.error(exc.message)

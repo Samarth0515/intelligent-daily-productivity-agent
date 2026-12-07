@@ -34,6 +34,16 @@ class ErrorCode(str, Enum):
     ITERATION_LIMIT = "ITERATION_LIMIT"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
+    # Phase 4 automation & mail delivery error codes
+    MAIL_AUTH_REQUIRED = "MAIL_AUTH_REQUIRED"
+    MAIL_TRANSIENT = "MAIL_TRANSIENT"
+    MAIL_SEND_UNKNOWN = "MAIL_SEND_UNKNOWN"
+    MAIL_PERMANENT_FAILURE = "MAIL_PERMANENT_FAILURE"
+    WORKER_LEASE_LOST = "WORKER_LEASE_LOST"
+    AUTOMATION_CONFIG_ERROR = "AUTOMATION_CONFIG_ERROR"
+    DAY_FROZEN = "DAY_FROZEN"
+    CUTOFF_EXCEEDED = "CUTOFF_EXCEEDED"
+
 
 class AppError(ValueError):
     """Base typed application error inheriting from ValueError for clean boundary handling."""
@@ -194,3 +204,104 @@ class TransientModelError(AppError):
         details: dict[str, Any] | None = None,
     ):
         super().__init__(code, message, details=details, retryable=True)
+
+
+class AutomationConfigError(AppError):
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None):
+        super().__init__(
+            ErrorCode.AUTOMATION_CONFIG_ERROR,
+            message,
+            details=details,
+            retryable=False,
+        )
+
+
+class WorkerLeaseLostError(AppError):
+    def __init__(
+        self,
+        message: str = "Worker lease is held by another active worker or has expired.",
+        *,
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(
+            ErrorCode.WORKER_LEASE_LOST,
+            message,
+            details=details,
+            retryable=True,
+        )
+
+
+class DayFrozenError(AppError):
+    def __init__(
+        self,
+        message: str = "This automation day is frozen and can no longer be modified.",
+        *,
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(ErrorCode.DAY_FROZEN, message, details=details, retryable=False)
+
+
+class CutoffExceededError(AppError):
+    def __init__(
+        self,
+        message: str = "The 23:59 local cutoff for today has passed.",
+        *,
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(
+            ErrorCode.CUTOFF_EXCEEDED, message, details=details, retryable=False
+        )
+
+
+class MailError(AppError):
+    """Base error for mail transport failures."""
+
+
+class MailAuthError(MailError):
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None):
+        super().__init__(
+            ErrorCode.MAIL_AUTH_REQUIRED,
+            message,
+            details=details,
+            retryable=False,
+        )
+
+
+class MailTransientError(MailError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: float | None = None,
+        details: dict[str, Any] | None = None,
+    ):
+        merged = dict(details or {})
+        if retry_after_seconds is not None:
+            merged["retry_after_seconds"] = retry_after_seconds
+        super().__init__(
+            ErrorCode.MAIL_TRANSIENT,
+            message,
+            details=merged,
+            retryable=True,
+        )
+        self.retry_after_seconds = retry_after_seconds
+
+
+class MailSendUncertainError(MailError):
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None):
+        super().__init__(
+            ErrorCode.MAIL_SEND_UNKNOWN,
+            message,
+            details=details,
+            retryable=False,
+        )
+
+
+class MailPermanentError(MailError):
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None):
+        super().__init__(
+            ErrorCode.MAIL_PERMANENT_FAILURE,
+            message,
+            details=details,
+            retryable=False,
+        )
