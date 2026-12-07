@@ -133,10 +133,13 @@ def _print_automation_status(services: AppServices) -> None:
     day = overview["day"]
     health = overview["health"]
     outbox = overview["outbox"]
+    inbound = overview["inbound_messages"]
+    audits = overview["feedback_events"]
 
     print(
         f"\nAutomation Status: enabled={settings.automation_enabled}, "
-        f"transport={settings.mail_transport}, level={settings.feature_level}"
+        f"transport={settings.mail_transport}, level={settings.feature_level}, "
+        f"email_llm_enabled={overview['email_llm_enabled_effective']}"
     )
     print(f"Gmail Auth: [{overview['gmail_auth']['code']}] {overview['gmail_auth']['message']}")
     if day is None:
@@ -144,8 +147,8 @@ def _print_automation_status(services: AppServices) -> None:
     else:
         print(
             f"Today Enrollment: {day.enrollment_status.value} "
-            f"(transport={day.transport_mode.value}, marker={day.correlation_marker}, "
-            f"frozen_at={day.frozen_at})"
+            f"(transport={day.transport_mode.value}, level={day.feature_level}, "
+            f"marker={day.correlation_marker}, frozen_at={day.frozen_at})"
         )
     if health is None:
         print("Worker Health: no ticks recorded yet (run `python -m worker`).")
@@ -162,6 +165,20 @@ def _print_automation_status(services: AppServices) -> None:
                 f"  - {item.mail_kind.value} [{item.state.value}] "
                 f"attempts={item.attempts} err={item.last_error_code or '-'}"
             )
+    if inbound:
+        print(f"Inbound Replies ({len(inbound)}):")
+        for item in inbound:
+            print(
+                f"  - [{item.state.value}] from={item.sender_email} "
+                f"code={item.reason_code or '-'} detail={item.reason_detail or '-'}"
+            )
+    if audits:
+        print(f"Feedback Audits ({len(audits)}):")
+        for ev in audits:
+            print(
+                f"  - [{ev.event_disposition.value}] outcome={ev.outcome.value} "
+                f"{ev.before_status}->{ev.after_status} note={ev.feedback_note or '-'}"
+            )
     for msg in overview["mismatches"]:
         print(f"WARNING: {msg}")
 
@@ -174,13 +191,13 @@ def main() -> None:
         clock=services.clock,
     )
 
-    print("=" * 60)
-    print("Intelligent Daily Productivity Agent (Phase 4 CLI)")
+    print("=" * 64)
+    print("Intelligent Daily Productivity Agent (Phase 5 CLI)")
     print(
         "Commands: 'tasks', 'schedule', 'confirm [id]', 'activate', "
-        "'automation', 'new', 'retry', 'exit'"
+        "'automation', 'feedback', 'new', 'retry', 'exit'"
     )
-    print("=" * 60)
+    print("=" * 64)
 
     last_retryable: dict | None = None
 
@@ -222,7 +239,7 @@ def main() -> None:
             except AppError as exc:
                 print(f"Agent: {exc.message}")
             continue
-        if lowered == "automation":
+        if lowered in {"automation", "feedback"}:
             _print_automation_status(services)
             continue
 

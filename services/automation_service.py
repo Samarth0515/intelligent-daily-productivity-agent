@@ -33,6 +33,7 @@ from models.automation import (
 )
 from models.schedule import Schedule, ScheduleStatus
 from repositories.automation_repository import AutomationRepository
+from repositories.feedback_repository import FeedbackRepository
 from repositories.mail_repository import MailRepository
 from repositories.receipt_repository import ReceiptRepository, canonical_request_hash
 from repositories.schedule_repository import ScheduleRepository
@@ -47,6 +48,7 @@ class AutomationService:
         mail_repository: MailRepository | None = None,
         schedule_repository: ScheduleRepository | None = None,
         receipt_repository: ReceiptRepository | None = None,
+        feedback_repository: FeedbackRepository | None = None,
         settings: AutomationSettings | None = None,
         clock: Clock | None = None,
         db_path: Path | str | None = None,
@@ -62,6 +64,9 @@ class AutomationService:
             db_path=self.db_path
         )
         self.receipt_repository = receipt_repository or ReceiptRepository(
+            db_path=self.db_path
+        )
+        self.feedback_repository = feedback_repository or FeedbackRepository(
             db_path=self.db_path
         )
         self.clock = clock or SystemClock()
@@ -342,6 +347,23 @@ class AutomationService:
             unknown_items = self.mail_repository.list_unknown(limit=20, connection=conn)
             health = self.automation_repository.get_health(conn)
             lease = self.automation_repository.get_lease(conn)
+            inbound_messages = (
+                self.feedback_repository.list_inbound_for_schedule(day.schedule_id, conn)
+                if day is not None
+                else []
+            )
+            feedback_events = (
+                self.feedback_repository.list_audit_events_for_schedule(
+                    day.schedule_id, conn
+                )
+                if day is not None
+                else []
+            )
+            db_llm_consent = self.feedback_repository.get_email_llm_consent(conn)
+
+        effective_llm_consent = (
+            db_llm_consent if db_llm_consent is not None else settings.email_llm_enabled
+        )
 
         mismatches: list[str] = []
         if health is not None:
@@ -387,4 +409,8 @@ class AutomationService:
             "lease": lease,
             "mismatches": mismatches,
             "gmail_auth": gmail_auth,
+            "inbound_messages": inbound_messages,
+            "feedback_events": feedback_events,
+            "email_llm_consent_db": db_llm_consent,
+            "email_llm_enabled_effective": effective_llm_consent,
         }

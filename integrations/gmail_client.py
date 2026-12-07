@@ -46,7 +46,9 @@ class MailTransport(Protocol):
         expected_recipient: str,
     ) -> SentMailLookupResult | None: ...
 
-    def get_thread(self, thread_id: str) -> dict[str, Any]: ...
+    def get_thread(
+        self, thread_id: str, *, payload_format: str = "full"
+    ) -> dict[str, Any]: ...
 
 
 def assert_safe_header_value(value: str, *, field_name: str) -> str:
@@ -447,13 +449,19 @@ class GmailClient:
 
         return None
 
-    def get_thread(self, thread_id: str) -> dict[str, Any]:
-        """Retrieve metadata for a known outgoing thread (never arbitrary inbox scan)."""
+    def get_thread(
+        self,
+        thread_id: str,
+        *,
+        payload_format: str = "full",
+    ) -> dict[str, Any]:
+        """Retrieve a known outgoing thread (never arbitrary inbox scan)."""
         cleaned = assert_safe_header_value(thread_id, field_name="thread_id")
+        fmt = payload_format if payload_format in {"full", "metadata", "minimal"} else "full"
         return self._execute_safe_read(
             lambda svc: svc.users()
             .threads()
-            .get(userId="me", id=cleaned, format="metadata")
+            .get(userId="me", id=cleaned, format=fmt)
             .execute(),
             op_name="threads.get",
         )

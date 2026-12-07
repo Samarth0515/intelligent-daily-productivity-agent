@@ -30,7 +30,7 @@ def test_automation_settings_defaults_and_validation(monkeypatch, tmp_path):
     assert settings.automation_enabled is False
     assert settings.mail_transport == "fake"
     assert settings.email_llm_enabled is False
-    assert settings.feature_level == 4
+    assert settings.feature_level == config.CURRENT_AUTOMATION_FEATURE_LEVEL
     assert settings.lease_ttl_seconds > settings.network_timeout_seconds
 
     with pytest.raises(ValueError, match="AUTOMATION_ENABLED=false"):

@@ -158,7 +158,7 @@ def _eval_r03_r04_r05_r07_r09_r10_and_boundary(db_path: Path) -> dict[str, bool]
     except sqlite3.IntegrityError:
         freeze_blocked = True
     results["P4-BOUNDARY"] = (
-        frozen_day.feature_level == 4
+        frozen_day.feature_level == cfg.feature_level
         and frozen_day.frozen_at is not None
         and freeze_blocked
         and "not active yet" in fake.sent_messages[0].body_text
@@ -271,12 +271,12 @@ def _eval_r12_r13(db_path: Path) -> dict[str, bool]:
 
 def _eval_x01(db_path: Path) -> None:
     ver = initialize_database(db_path)
-    assert ver == 2
+    assert ver >= 2
     conn = sqlite3.connect(str(db_path))
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "automation_days" in tables and "mail_outbox" in tables
-        assert "inbound_messages" not in tables and "daily_reports" not in tables
+        assert "daily_reports" not in tables and "report_versions" not in tables
     finally:
         conn.close()
 

@@ -74,7 +74,7 @@ if "last_retryable_turn" not in st.session_state:
 
 with st.sidebar:
     st.title("Productivity Agent")
-    st.caption(f"Phase 4 · {clock.timezone_name}")
+    st.caption(f"Phase 5 · {clock.timezone_name}")
     st.write(today.strftime("%A, %d %B %Y"))
     st.divider()
 
@@ -91,15 +91,17 @@ with st.sidebar:
 
     st.divider()
     auto_settings = services.automation_settings
-    st.markdown("**Reminder Automation**")
+    eff_llm = services.feedback_service.effective_email_llm_enabled()
+    st.markdown("**Automation & Feedback**")
     st.caption(
         f"Enabled: `{auto_settings.automation_enabled}` · "
         f"Transport: `{auto_settings.mail_transport}` · "
-        f"Level: `{auto_settings.feature_level}`"
+        f"Level: `{auto_settings.feature_level}` · "
+        f"Email LLM: `{eff_llm}`"
     )
     st.caption(
-        "Phase 4 sends scheduled task reminders and final check-in requests. "
-        "Email reply feedback processing and daily reports are not yet active."
+        "Phase 5 sends scheduled reminders and silently processes correlated email replies "
+        "before 11:59 PM local time. Automated daily reporting is not active yet."
     )
 
 # ----------------------------------------
@@ -280,6 +282,7 @@ with dashboard_column:
                         if task.status.value == "in_progress"
                         else task.status.value
                     ),
+                    "Feedback": task.feedback or "",
                 }
                 for task in tasks
             ]
@@ -550,3 +553,71 @@ with dashboard_column:
                                 st.rerun()
                             except AppError as exc:
                                 st.error(exc.message)
+
+        st.divider()
+        st.markdown("**Asynchronous Email Feedback & Consent (Phase 5)**")
+        eff_llm_consent = overview["email_llm_enabled_effective"]
+        st.caption(
+            "When Email-to-Groq LLM extraction is enabled, only extracted non-quoted reply text "
+            "and task names for correlated threads are sent to Groq (never full mailboxes or attachments). "
+            "When disabled, strict syntax such as `TaskName: completed` still works."
+        )
+        consent_col1, consent_col2 = st.columns([2, 1])
+        with consent_col1:
+            st.write(
+                f"Natural-language Email LLM consent: "
+                f"**{'Enabled' if eff_llm_consent else 'Disabled (strict syntax only)'}**"
+            )
+        with consent_col2:
+            toggle_label = (
+                "Revoke Email LLM Consent"
+                if eff_llm_consent
+                else "Grant Email LLM Consent"
+            )
+            if st.button(toggle_label, key="toggle_email_llm_consent"):
+                services.feedback_repository.set_email_llm_consent(
+                    not eff_llm_consent,
+                    now_utc=clock.now_utc(),
+                )
+                st.rerun()
+
+        inbound_items = overview["inbound_messages"]
+        audit_events = overview["feedback_events"]
+
+        st.markdown("**Inbound Reply Processing (Today)**")
+        if not inbound_items:
+            st.caption("No inbound replies recorded for today yet.")
+        else:
+            inb_rows = [
+                {
+                    "State": item.state.value,
+                    "Sender": item.sender_email,
+                    "Received (Local)": _format_local_dt(
+                        item.provider_internal_date_utc, clock.timezone_name
+                    ),
+                    "Code": item.reason_code or "",
+                    "Summary": item.reason_detail or "",
+                }
+                for item in inbound_items
+            ]
+            st.dataframe(inb_rows, hide_index=True, width="stretch")
+
+        st.markdown("**Feedback Audit History (Today)**")
+        if not audit_events:
+            st.caption("No task feedback updates audited for today yet.")
+        else:
+            task_names = {t.id: t.name for t in tasks}
+            audit_rows = [
+                {
+                    "Task": task_names.get(ev.task_id, ev.task_id[:8]),
+                    "Disposition": ev.event_disposition.value,
+                    "Outcome": ev.outcome.value,
+                    "Transition": f"{ev.before_status} -> {ev.after_status}",
+                    "Note": ev.feedback_note or "",
+                    "Applied (Local)": _format_local_dt(
+                        ev.applied_at_utc, clock.timezone_name
+                    ),
+                }
+                for ev in audit_events
+            ]
+            st.dataframe(audit_rows, hide_index=True, width="stretch")

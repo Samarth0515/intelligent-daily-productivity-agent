@@ -10,6 +10,7 @@ from models.automation import AutomationDay, AutomationEvent, AutomationTaskSnap
 from models.schedule import ScheduleStatus
 from models.task import Task, TaskStatus
 from repositories.automation_repository import AutomationRepository
+from repositories.feedback_repository import FeedbackRepository
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
 
@@ -29,10 +30,12 @@ class LifecycleService:
         task_repository: TaskRepository,
         schedule_repository: ScheduleRepository,
         automation_repository: AutomationRepository,
+        feedback_repository: FeedbackRepository | None = None,
     ):
         self.task_repository = task_repository
         self.schedule_repository = schedule_repository
         self.automation_repository = automation_repository
+        self.feedback_repository = feedback_repository
 
     def apply_guarded_status(
         self,
@@ -210,4 +213,10 @@ class LifecycleService:
             reason="day_cutoff",
             connection=connection,
         )
+        if self.feedback_repository is not None:
+            self.feedback_repository.mark_pending_inbound_late_for_schedule(
+                day.schedule_id,
+                now_utc=now_utc,
+                connection=connection,
+            )
         return frozen_day

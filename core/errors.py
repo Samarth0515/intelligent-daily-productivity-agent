@@ -44,6 +44,10 @@ class ErrorCode(str, Enum):
     DAY_FROZEN = "DAY_FROZEN"
     CUTOFF_EXCEEDED = "CUTOFF_EXCEEDED"
 
+    # Phase 5 feedback processing error codes
+    FEEDBACK_AMBIGUOUS = "FEEDBACK_AMBIGUOUS"
+    FEEDBACK_CUTOFF = "FEEDBACK_CUTOFF"
+
 
 class AppError(ValueError):
     """Base typed application error inheriting from ValueError for clean boundary handling."""

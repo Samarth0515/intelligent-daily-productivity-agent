@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -53,7 +54,9 @@ class FakeMailTransport:
         self.queued_faults: list[str] = []
         self.indexing_lag_remaining: dict[str, int] = {}
         self.account_mismatch: bool = False
+        self.thread_replies: dict[str, list[dict[str, Any]]] = {}
         self._counter = 0
+        self._reply_counter = 0
 
     def inject_fault(self, fault: str) -> None:
         """Queue one fault for the next send_message call.
@@ -174,17 +177,142 @@ class FakeMailTransport:
                 )
         return None
 
-    def get_thread(self, thread_id: str) -> dict[str, Any]:
-        msgs = [m for m in self.sent_messages if m.provider_thread_id == thread_id]
+    def inject_reply(
+        self,
+        *,
+        thread_id: str,
+        sender_email: str,
+        recipient_email: str,
+        subject: str,
+        body_text: str | None = None,
+        html_body: str | None = None,
+        internal_date_utc: datetime | None = None,
+        in_reply_to: str | None = None,
+        references: str | None = None,
+        rfc_message_id: str | None = None,
+        reply_to: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        label_ids: list[str] | None = None,
+        provider_message_id: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Inject a synthetic Gmail-shaped inbound message onto a known thread."""
+        self._reply_counter += 1
+        msg_id = provider_message_id or f"fake-inb-{self._reply_counter:04d}"
+        ts = internal_date_utc or self.clock.now_utc()
+        internal_ms = str(int(ts.timestamp() * 1000))
+        rfc_mid = rfc_message_id or f"<reply-{self._reply_counter:04d}@external.test>"
+
+        headers: list[dict[str, str]] = [
+            {"name": "From", "value": sender_email},
+            {"name": "To", "value": recipient_email},
+            {"name": "Subject", "value": subject},
+            {"name": "Message-ID", "value": rfc_mid},
+        ]
+        if reply_to:
+            headers.append({"name": "Reply-To", "value": reply_to})
+        if in_reply_to:
+            headers.append({"name": "In-Reply-To", "value": in_reply_to})
+        if references:
+            headers.append({"name": "References", "value": references})
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers.append({"name": k, "value": v})
+
+        def _b64(val: str) -> str:
+            return base64.urlsafe_b64encode(val.encode("utf-8")).decode("ascii")
+
+        parts: list[dict[str, Any]] = []
+        if body_text is not None:
+            parts.append(
+                {
+                    "partId": "0",
+                    "mimeType": "text/plain",
+                    "headers": [{"name": "Content-Type", "value": "text/plain; charset=utf-8"}],
+                    "body": {"data": _b64(body_text), "size": len(body_text.encode("utf-8"))},
+                }
+            )
+        if html_body is not None:
+            parts.append(
+                {
+                    "partId": str(len(parts)),
+                    "mimeType": "text/html",
+                    "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+                    "body": {"data": _b64(html_body), "size": len(html_body.encode("utf-8"))},
+                }
+            )
+        if attachments:
+            for att in attachments:
+                parts.append(att)
+
+        if len(parts) == 1 and not attachments and body_text is not None:
+            payload: dict[str, Any] = {
+                "mimeType": "text/plain",
+                "headers": headers,
+                "body": parts[0]["body"],
+            }
+        elif len(parts) == 1 and not attachments and html_body is not None:
+            payload = {
+                "mimeType": "text/html",
+                "headers": headers,
+                "body": parts[0]["body"],
+            }
+        else:
+            payload = {
+                "mimeType": "multipart/mixed" if attachments else "multipart/alternative",
+                "headers": headers,
+                "parts": parts,
+            }
+
+        raw_msg = {
+            "id": msg_id,
+            "threadId": thread_id,
+            "internalDate": internal_ms,
+            "labelIds": label_ids if label_ids is not None else ["INBOX"],
+            "payload": payload,
+        }
+        self.thread_replies.setdefault(thread_id, []).append(raw_msg)
+        return raw_msg
+
+    def inject_raw_thread_message(self, thread_id: str, raw_message: dict[str, Any]) -> None:
+        """Inject an arbitrary raw Gmail-shaped message dict (e.g., malformed MIME) for testing."""
+        self.thread_replies.setdefault(thread_id, []).append(raw_message)
+
+    def get_thread(
+        self,
+        thread_id: str,
+        *,
+        payload_format: str = "full",
+    ) -> dict[str, Any]:
+        outbound_msgs = [
+            {
+                "id": m.provider_message_id,
+                "threadId": m.provider_thread_id,
+                "internalDate": str(int(m.sent_at_utc.timestamp() * 1000)),
+                "labelIds": ["SENT"],
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [
+                        {"name": "From", "value": m.sender_account},
+                        {"name": "To", "value": m.recipient_email},
+                        {"name": "Subject", "value": m.subject},
+                        {"name": "Message-ID", "value": m.rfc_message_id},
+                        {"name": "X-Productivity-Correlation", "value": m.correlation_marker},
+                        {"name": "X-Productivity-Mail-Kind", "value": m.mail_kind},
+                        {"name": "Auto-Submitted", "value": "auto-generated"},
+                    ],
+                    "body": {
+                        "data": base64.urlsafe_b64encode(
+                            m.body_text.encode("utf-8")
+                        ).decode("ascii")
+                    },
+                },
+            }
+            for m in self.sent_messages
+            if m.provider_thread_id == thread_id
+        ]
+        replies = list(self.thread_replies.get(thread_id, []))
         return {
             "id": thread_id,
-            "messages": [
-                {
-                    "id": m.provider_message_id,
-                    "threadId": m.provider_thread_id,
-                    "rfc_message_id": m.rfc_message_id,
-                    "subject": m.subject,
-                }
-                for m in msgs
-            ],
+            "messages": outbound_msgs + replies,
         }
