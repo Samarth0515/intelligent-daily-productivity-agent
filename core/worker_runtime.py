@@ -19,10 +19,13 @@ from models.automation import (
     WorkerStatus,
 )
 from repositories.automation_repository import AutomationRepository
+from repositories.feedback_repository import FeedbackRepository
 from repositories.mail_repository import MailRepository
 from repositories.receipt_repository import ReceiptRepository
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
+from services.feedback_interpreter import FeedbackInterpreter
+from services.feedback_service import FeedbackService
 from services.lifecycle_service import LifecycleService
 from services.outbox_service import OutboxService
 from services.reminder_service import ReminderService
@@ -44,6 +47,13 @@ class WorkerTickResult:
     emails_unknown: int = 0
     emails_failed: int = 0
     reconciled_sent: int = 0
+    threads_polled: int = 0
+    inbound_discovered: int = 0
+    inbound_applied: int = 0
+    inbound_noop: int = 0
+    inbound_ambiguous: int = 0
+    inbound_rejected: int = 0
+    inbound_late: int = 0
     auth_required: bool = False
     worker_status: WorkerStatus = WorkerStatus.IDLE
     last_error_code: str | None = None
@@ -64,6 +74,8 @@ class WorkerRuntime:
         task_repository: TaskRepository | None = None,
         schedule_repository: ScheduleRepository | None = None,
         receipt_repository: ReceiptRepository | None = None,
+        feedback_repository: FeedbackRepository | None = None,
+        feedback_model: object | None = None,
         owner_id: str | None = None,
     ):
         self.settings = settings
@@ -81,10 +93,14 @@ class WorkerRuntime:
         self.receipt_repository = receipt_repository or ReceiptRepository(
             db_path=self.db_path
         )
+        self.feedback_repository = feedback_repository or FeedbackRepository(
+            db_path=self.db_path
+        )
         self.lifecycle_service = LifecycleService(
             task_repository=self.task_repository,
             schedule_repository=self.schedule_repository,
             automation_repository=self.automation_repository,
+            feedback_repository=self.feedback_repository,
         )
         self.reminder_service = ReminderService(
             automation_repository=self.automation_repository,
@@ -95,6 +111,15 @@ class WorkerRuntime:
             mail_repository=self.mail_repository,
             automation_repository=self.automation_repository,
             receipt_repository=self.receipt_repository,
+            settings=self.settings,
+            clock=self.clock,
+            db_path=self.db_path,
+        )
+        self.feedback_service = FeedbackService(
+            automation_repository=self.automation_repository,
+            feedback_repository=self.feedback_repository,
+            task_repository=self.task_repository,
+            interpreter=FeedbackInterpreter(model=feedback_model),
             settings=self.settings,
             clock=self.clock,
             db_path=self.db_path,
@@ -366,13 +391,20 @@ class WorkerRuntime:
             result.last_error_code = ErrorCode.MAIL_AUTH_REQUIRED.value
             result.last_error_detail = "Gmail OAuth reauthorization required."
 
-        # 2. Drain due automation events in canonical chronological & priority order
+        # 2. Drain due non-cutoff automation events in canonical chronological & priority order
         fencing_token = self._acquire_or_renew()
         due_events = self.automation_repository.list_due_pending_events(
             self.clock.now_utc(),
             limit=event_batch_limit,
         )
-        for ev in due_events:
+        non_cutoff_events = [
+            ev for ev in due_events if ev.event_kind != AutomationEventKind.DAY_CUTOFF
+        ]
+        cutoff_events = [
+            ev for ev in due_events if ev.event_kind == AutomationEventKind.DAY_CUTOFF
+        ]
+
+        for ev in non_cutoff_events:
             outcome = self._process_single_event(ev, fencing_token=fencing_token)
             if outcome == "done":
                 result.events_processed += 1
@@ -381,7 +413,55 @@ class WorkerRuntime:
             else:
                 result.events_failed += 1
 
-        # 3. Flush due outbox rows (unless auth already blocked)
+        # 3. Poll known threads and process eligible inbound feedback BEFORE cutoff freeze
+        if not result.auth_required:
+            fencing_token = self._acquire_or_renew()
+            poll_stats, text_cache = self.feedback_service.poll_known_threads(
+                self.mail_transport,
+                owner_id=self.owner_id,
+                fencing_token=fencing_token,
+            )
+            result.threads_polled = poll_stats.threads_polled
+            result.inbound_discovered = poll_stats.inbound_discovered
+            result.inbound_rejected += poll_stats.inbound_rejected
+            result.inbound_ambiguous += poll_stats.inbound_ambiguous
+            result.inbound_late += poll_stats.inbound_late
+            if poll_stats.auth_required:
+                result.auth_required = True
+                result.last_error_code = poll_stats.last_error_code
+                result.last_error_detail = poll_stats.last_error_detail
+
+            if not result.auth_required:
+                fencing_token = self._acquire_or_renew()
+                fb_stats = self.feedback_service.process_pending_inbound(
+                    self.mail_transport,
+                    owner_id=self.owner_id,
+                    fencing_token=fencing_token,
+                    text_cache=text_cache,
+                )
+                result.inbound_applied += fb_stats.inbound_applied
+                result.inbound_noop += fb_stats.inbound_noop
+                result.inbound_ambiguous += fb_stats.inbound_ambiguous
+                result.inbound_rejected += fb_stats.inbound_rejected
+                result.inbound_late += fb_stats.inbound_late
+                if fb_stats.auth_required:
+                    result.auth_required = True
+                    result.last_error_code = fb_stats.last_error_code
+                    result.last_error_detail = fb_stats.last_error_detail
+
+        # 4. Process due DAY_CUTOFF freeze events after feedback admission window
+        if cutoff_events:
+            fencing_token = self._acquire_or_renew()
+            for ev in cutoff_events:
+                outcome = self._process_single_event(ev, fencing_token=fencing_token)
+                if outcome == "done":
+                    result.events_processed += 1
+                elif outcome == "skipped":
+                    result.events_skipped += 1
+                else:
+                    result.events_failed += 1
+
+        # 5. Flush due outbox rows (unless auth already blocked)
         if not result.auth_required:
             fencing_token = self._acquire_or_renew()
             flush_stats = self.outbox_service.flush_due_outbox(

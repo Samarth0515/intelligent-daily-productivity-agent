@@ -24,7 +24,7 @@ def test_config_import_safe_without_groq_key(monkeypatch: pytest.MonkeyPatch, tm
 
 def test_database_isolation_wal_and_backup(temp_db_path, fixed_clock, tmp_path):
     version = initialize_database(temp_db_path, clock=fixed_clock)
-    assert version == 2
+    assert version == 3
     assert temp_db_path.exists()
 
     with get_connection(temp_db_path) as conn:
@@ -33,14 +33,14 @@ def test_database_isolation_wal_and_backup(temp_db_path, fixed_clock, tmp_path):
         uv = conn.execute("PRAGMA user_version").fetchone()[0]
         assert journal.lower() == "wal"
         assert fk == 1
-        assert uv == 2
+        assert uv == 3
 
     backup_file = tmp_path / "backup" / "prod_backup.db"
     backup_database(temp_db_path, backup_file)
     assert backup_file.exists()
     check_conn = sqlite3.connect(str(backup_file))
     try:
-        assert check_conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert check_conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert check_conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         check_conn.close()

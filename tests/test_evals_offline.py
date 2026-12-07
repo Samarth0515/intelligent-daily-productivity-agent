@@ -1,7 +1,8 @@
-"""Verify all Phase 3 and Phase 4 evaluation cases pass offline contract checks on disposable DBs."""
+"""Verify all Phase 3, Phase 4, and Phase 5 evaluation cases pass offline contract checks."""
 
 from evals.run_phase3 import run_suite
 from evals.run_phase4 import run_eval
+from evals.run_phase5 import run_offline_eval
 
 
 def test_offline_eval_contract_suite():
@@ -15,3 +16,7 @@ def test_offline_eval_contract_suite():
 
 def test_phase4_offline_eval_suite():
     assert run_eval() == 0
+
+
+def test_phase5_offline_eval_suite():
+    assert run_offline_eval() == 0

@@ -78,5 +78,5 @@ def test_streamlit_phase4_confirm_with_enrollment_and_no_background_worker(
         and live_services.clock.local_time().minute < 59
     ):
         assert day is not None
-        assert day.feature_level == 4
+        assert day.feature_level == live_services.automation_settings.feature_level
         assert live_services.automation_repository.get_lease() is None

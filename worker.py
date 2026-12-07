@@ -157,7 +157,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"Worker tick complete: status={res.worker_status.value} "
                 f"events={res.events_processed} skipped_events={res.events_skipped} "
                 f"sent={res.emails_sent} skipped_mail={res.emails_skipped} "
-                f"unknown={res.emails_unknown} reconciled={res.reconciled_sent}"
+                f"unknown={res.emails_unknown} reconciled={res.reconciled_sent} "
+                f"inbound_applied={res.inbound_applied} inbound_ambiguous={res.inbound_ambiguous} "
+                f"inbound_late={res.inbound_late}"
             )
             return 0 if not res.auth_required and res.events_failed == 0 else 1
         except WorkerLeaseLostError as exc:

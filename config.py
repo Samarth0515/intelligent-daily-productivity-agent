@@ -17,7 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_TIMEZONE = "Asia/Kolkata"
-CURRENT_AUTOMATION_FEATURE_LEVEL = 4
+CURRENT_AUTOMATION_FEATURE_LEVEL = 5
 
 _EMAIL_RE = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
 
@@ -143,6 +143,10 @@ class AutomationSettings:
     lease_ttl_seconds: int = 45
     log_level: str = "INFO"
     retention_days: int = 30
+    store_reply_excerpt: bool = False
+    max_inbound_bytes: int = 16384
+    max_inbound_chars: int = 4000
+    max_inbound_attempts: int = 4
     feature_level: int = CURRENT_AUTOMATION_FEATURE_LEVEL
 
     @classmethod
@@ -191,6 +195,18 @@ class AutomationSettings:
             minimum=5,
         )
         retention_days = _parse_int_env("AUTOMATION_RETENTION_DAYS", 30, minimum=1)
+        store_reply_excerpt = _parse_bool_env(
+            "AUTOMATION_STORE_REPLY_EXCERPT", default=False
+        )
+        max_inbound_bytes = _parse_int_env(
+            "AUTOMATION_MAX_INBOUND_BYTES", 16384, minimum=512
+        )
+        max_inbound_chars = _parse_int_env(
+            "AUTOMATION_MAX_INBOUND_CHARS", 4000, minimum=200
+        )
+        max_inbound_attempts = _parse_int_env(
+            "AUTOMATION_MAX_INBOUND_ATTEMPTS", 4, minimum=1
+        )
         log_level = (os.getenv("LOG_LEVEL") or "INFO").strip().upper() or "INFO"
 
         return cls(
@@ -212,6 +228,10 @@ class AutomationSettings:
             lease_ttl_seconds=max(lease_ttl, int(network_timeout) + 5),
             log_level=log_level,
             retention_days=retention_days,
+            store_reply_excerpt=store_reply_excerpt,
+            max_inbound_bytes=max_inbound_bytes,
+            max_inbound_chars=max_inbound_chars,
+            max_inbound_attempts=max_inbound_attempts,
             feature_level=CURRENT_AUTOMATION_FEATURE_LEVEL,
         )
 

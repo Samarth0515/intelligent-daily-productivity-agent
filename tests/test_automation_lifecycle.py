@@ -64,7 +64,7 @@ def test_r01_r02_draft_has_zero_events_and_confirm_enroll_is_atomic_and_idempote
 
     day = services.automation_repository.get_day_by_schedule_id(confirmed.id)
     assert day is not None
-    assert day.feature_level == 4
+    assert day.feature_level == settings.feature_level
     events = services.automation_repository.get_events_for_schedule(confirmed.id)
     assert len(events) == 5  # REMINDER, TASK_START, TASK_END, FINAL_FEEDBACK_REQUEST, DAY_CUTOFF
 

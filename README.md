@@ -1,6 +1,6 @@
-# Intelligent Daily Productivity Agent (Phase 4)
+# Intelligent Daily Productivity Agent (Phase 5)
 
-A single-user, local-first daily task planner, deterministic schedule builder, and autonomous reminder automation engine powered by Python, LangChain, ChatGroq, Pydantic v2, SQLite (WAL), APScheduler 3.x, Gmail API, and Streamlit (plus CLI).
+A single-user, local-first daily task planner, deterministic schedule builder, autonomous reminder engine, and correlated email feedback processor powered by Python, LangChain, ChatGroq, Pydantic v2, SQLite (WAL), APScheduler 3.x, Gmail API, and Streamlit (plus CLI).
 
 ## Key Capabilities
 
@@ -10,15 +10,15 @@ A single-user, local-first daily task planner, deterministic schedule builder, a
 - **Deterministic Same-Day Scheduling:** Pure Python `SchedulingEngine` reserves fixed preferences first, checks overlaps/bounds with actionable conflict messages, uses first-fit plus bounded memoized gap packing, and verifies final schedule invariants.
 - **Trusted Approval & Structural Locking:** Draft schedules are confirmed only via the Streamlit **Confirm Schedule** button or CLI `confirm` command with expected reviewed ID and date checks.
 
-### Phase 4 (New — Autonomous Reminder Automation)
-- **Durable Enrollment & Snapshots (Schema v2):** Explicit opt-in enrollment (`AUTOMATION_ENABLED=true`) atomically snapshots the confirmed day (`automation_days`, `automation_tasks`) with frozen timezone, UTC task windows, immutable `feature_level=4`, `23:59:00` local cutoff, and idempotent `automation_events` (`REMINDER`, `TASK_START`, `TASK_END`, `FINAL_FEEDBACK_REQUEST`, `DAY_CUTOFF`). Historical or draft days are never auto-enrolled.
+### Phase 4 (Preserved — Autonomous Reminder Automation)
+- **Durable Enrollment & Snapshots (Schema v2+):** Explicit opt-in enrollment (`AUTOMATION_ENABLED=true`) atomically snapshots the confirmed day (`automation_days`, `automation_tasks`) with frozen timezone, UTC task windows, immutable `feature_level` (`4` for Phase 4 days, `5` for Phase 5 days), `23:59:00` local cutoff, and idempotent `automation_events`. Historical or draft days are never auto-enrolled, and existing level-4 enrollments remain reminder-only without retroactive feedback ingestion.
 - **Standalone APScheduler Worker:** `python -m worker` runs `BlockingScheduler` (`coalesce=True`, `max_instances=1`) independently from Streamlit/CLI with a renewable SQLite singleton lease and monotonic fencing token.
-- **10-Minute Reminders, Lifecycle & Final Check-In:**
-  - Sends one plain-text reminder 10 minutes before each task (`REMINDER`). The first reminder is introductory only; subsequent reminders display daily progress and request feedback only on earlier tasks that have ended without terminal feedback (adjacent running tasks are labelled in their scheduled window, never falsely overdue).
-  - Transitions task statuses (`pending -> in_progress -> awaiting_feedback`) and marks the schedule `ended` at the last actual task end while preserving structural locks.
-  - Enqueues one final feedback check-in at the last scheduled task end (before `23:59:00` local cutoff) and freezes the day at cutoff.
-- **Durable Outbox & Conservative Gmail Delivery:** Persists a stable RFC `Message-ID` before sending; retries definite transient rejections with bounded exponential backoff (honoring `Retry-After` and skipping stale reminders at/after task start); marks timeouts/5xx as `unknown` and reconciles via Gmail `Sent` search (`rfc822msgid:`) without blind resending.
-- **Fake Transport Default:** Defaults to `AUTOMATION_ENABLED=false` and `MAIL_TRANSPORT=fake` so local planning, testing, and demos work safely without Gmail credentials or real emails.
+- **10-Minute Reminders, Lifecycle & Conservative Gmail Outbox:** Sends one plain-text reminder 10 minutes before each task, updates scheduled window statuses, enforces pre-send staleness checks, and reconciles `unknown` sends via `rfc822msgid:` Sent search without blind resending.
+
+### Phase 5 (New — Intelligent Asynchronous Feedback Processing)
+- **Known-Thread Polling & Defensive Correlation (Schema v3):** Polls only known sent notification threads (`provider_thread_id`) for unfrozen `feature_level >= 5` days. Excludes app-authored outbound mail via provider ID, RFC `Message-ID`, and `X-Productivity-Mail-Kind` while allowing human self-mail replies (`sender == recipient`). Rejects wrong senders, mismatched `Reply-To`, auto-replies, forwards, malformed MIME, oversize payloads, and ambiguous quote boundaries before calling any model.
+- **Restricted Feedback Extraction & Privacy:** Supports deterministic strict syntax (`TaskName: completed (note)`) with zero LLM calls, and optional tool-free `ChatGroq` extraction when explicitly consented (`EMAIL_LLM_ENABLED=true` or UI consent toggle). Validates candidate refs, verbatim reply evidence quotes, future/uncertain phrasing, contradictions, and injection strings; stores only content hashes by default (`AUTOMATION_STORE_REPLY_EXCERPT=false`).
+- **Atomic Updates, Audit Trail & `23:59:00` Cutoff:** Updates `tasks.status`/`tasks.feedback`, `task_feedback_cursors`, `feedback_events` (immutable audit), and `inbound_messages` in one `BEGIN IMMEDIATE` transaction. Enforces per-task source ordering (`internalDate` + message ID), preserves explicit early feedback across task end, sends zero acknowledgment/clarification emails, and enforces exclusive `23:59:00` local admission cutoff.
 
 ## Setup
 
@@ -71,7 +71,7 @@ python -m worker --status
 ```powershell
 python main.py
 ```
-CLI commands: `tasks`, `schedule`, `confirm [id] [--enroll|--no-enroll]`, `activate`, `automation`, `new`, `retry`, `exit`.
+CLI commands: `tasks`, `schedule`, `confirm [id] [--enroll|--no-enroll]`, `activate`, `automation`, `feedback`, `new`, `retry`, `exit`.
 
 ### One-Time Gmail Desktop OAuth Setup (Optional, Real Mail)
 1. In Google Cloud Console, enable the **Gmail API** and create an **OAuth 2.0 Client ID** of type **Desktop app**. Download the JSON to `credentials.json` (gitignored).
@@ -85,13 +85,13 @@ CLI commands: `tasks`, `schedule`, `confirm [id] [--enroll|--no-enroll]`, `activ
 
 ## Database Backup & Migration Procedure
 
-Before running the v2 migration on an existing `data/productivity.db` file, create a consistent SQLite backup using Python's SQLite Backup API (safe with WAL mode; do **not** copy live WAL files with `cp`):
+Before running the v3 migration on an existing `data/productivity.db` file, create a consistent SQLite backup using Python's SQLite Backup API (safe with WAL mode; do **not** copy live WAL files with `cp`):
 
 ```powershell
-python -c "from database.connection import backup_database; backup_database('data/productivity.db', 'backups/productivity_pre_v2.db')"
+python -c "from database.connection import backup_database; backup_database('data/productivity.db', 'backups/productivity_pre_v3.db')"
 ```
 
-`initialize_database()` runs forward sequential migrations (`v0 -> v1 -> v2`) inside a `BEGIN IMMEDIATE` transaction, adding `automation_days`, `automation_tasks`, `automation_events`, `mail_outbox`, `worker_lease`, `worker_health`, and v2 freeze/ended triggers while preserving all historical tasks and schedules (existing confirmed days are never auto-enrolled). To roll back, stop Streamlit/CLI/worker, remove stale `-wal`/`-shm` sidecars if present, and restore via `backup_database('backups/productivity_pre_v2.db', 'data/productivity.db')`.
+`initialize_database()` runs forward sequential migrations (`v0 -> v1 -> v2 -> v3`) inside a `BEGIN IMMEDIATE` transaction, adding `inbound_messages`, `feedback_events`, `task_feedback_cursors`, `automation_preferences`, and immutable audit/freeze triggers while preserving all historical tasks, schedules, and earlier level-4 enrollments untouched. To roll back, stop Streamlit/CLI/worker, remove stale `-wal`/`-shm` sidecars if present, and restore via `backup_database('backups/productivity_pre_v3.db', 'data/productivity.db')`.
 
 ## Testing & Evaluations
 
@@ -104,20 +104,21 @@ python -c "from database.connection import backup_database; backup_database('dat
   python -m pytest --collect-only -q
   python -m pytest -q -m "not live"
   ```
-- **Phase 3 & Phase 4 behavioral contract evaluations:**
+- **Phase 3–5 behavioral contract evaluations:**
   ```powershell
   python -m evals.run_phase3
   python -m evals.run_phase4
+  python -m evals.run_phase5
   ```
-- **Opt-in live Groq evaluation (Phase 3 planning only, temporary DBs):**
+- **Opt-in live Groq evaluation (temporary DBs only, never connects to real mailbox):**
   ```powershell
   $env:LIVE_EVALS="1"
   python -m evals.run_phase3 --live
+  python -m evals.run_phase5 --live
   ```
 
-## Operational Constraints & Phase 5 Boundary
+## Operational Constraints & Phase 6 Boundary
 
-- **Local-only runtime:** The local machine and `python -m worker` must be running and connected for timely reminders; no reminders execute while powered off.
-- **Misfire & cutoff policy:** Reminders whose due time passed before activation/recovery still send if before the task's scheduled start; reminders at or after task start (including queued retries) are skipped rather than sent stale. At `23:59:00` local time (`DAY_CUTOFF`), pending events are closed and task statuses/feedback are frozen.
-- **No blind resend on `unknown`:** Network timeouts or 5xx responses during Gmail `send` mark the outbox item `unknown` and reconcile via `rfc822msgid:` Sent search; manual retry requires explicit operator duplicate-risk acknowledgment in the UI.
-- **Phase 5–6 deferred:** Asynchronous email reply parsing/interpretation (`inbound_messages`, `feedback_events`) and daily productivity report generation/emails (`daily_reports`, `report_versions`) are NOT implemented in Phase 4. Phase 4 emails explicitly disclose that automated reply processing and reporting are not yet active.
+- **Local-only runtime:** The local machine and `python -m worker` must be running and connected for timely reminders and feedback polling; no background work executes while powered off.
+- **Conservative cutoff policy:** `23:59:00` local time is an exclusive admission cutoff requiring both provider receipt (`internalDate`) and application commit before `23:59:00`. Messages arriving right before cutoff that are not polled/committed before `23:59:00` become `late`.
+- **Phase 6 deferred:** Daily productivity report generation, immutable report versions (`daily_reports`, `report_versions`), and report emails are NOT implemented in Phase 5. Phase 5 emails disclose that automated reporting is not yet active.

@@ -10,7 +10,7 @@ from models.task import Task
 from utils.clock import Clock, SystemClock
 from utils.time_parser import format_time_hms
 
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 3
 
 _KNOWN_TRIGGERS = (
     "lock_tasks_insert",
@@ -29,6 +29,11 @@ _KNOWN_TRIGGERS = (
     "lock_automation_days_delete",
     "lock_automation_tasks_update",
     "lock_automation_tasks_delete",
+    "lock_feedback_events_update",
+    "lock_feedback_events_delete",
+    "lock_feedback_events_frozen_insert",
+    "lock_task_feedback_cursors_frozen_insert",
+    "lock_task_feedback_cursors_frozen_update",
 )
 
 
@@ -705,6 +710,210 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection, now_iso: str) -> None:
     connection.execute("PRAGMA user_version = 2")
 
 
+def _create_v3_triggers(connection: sqlite3.Connection) -> None:
+    """Install complete v3 triggers (v2 locks + immutable feedback audit & freeze guards)."""
+    _create_v2_triggers(connection)
+
+    connection.execute("""
+        CREATE TRIGGER lock_feedback_events_update
+        BEFORE UPDATE ON feedback_events
+        BEGIN
+            SELECT RAISE(ABORT, 'Feedback audit events are immutable.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_feedback_events_delete
+        BEFORE DELETE ON feedback_events
+        BEGIN
+            SELECT RAISE(ABORT, 'Feedback audit events cannot be deleted.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_feedback_events_frozen_insert
+        BEFORE INSERT ON feedback_events
+        WHEN EXISTS (
+            SELECT 1 FROM automation_days
+            WHERE schedule_id = NEW.schedule_id
+            AND frozen_at IS NOT NULL
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Automation day is frozen; feedback audit events cannot be added.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_task_feedback_cursors_frozen_insert
+        BEFORE INSERT ON task_feedback_cursors
+        WHEN EXISTS (
+            SELECT 1 FROM automation_days
+            WHERE schedule_id = NEW.schedule_id
+            AND frozen_at IS NOT NULL
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Automation day is frozen; feedback cursors cannot be modified.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_task_feedback_cursors_frozen_update
+        BEFORE UPDATE ON task_feedback_cursors
+        WHEN EXISTS (
+            SELECT 1 FROM automation_days
+            WHERE schedule_id = NEW.schedule_id
+            AND frozen_at IS NOT NULL
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Automation day is frozen; feedback cursors cannot be modified.');
+        END
+    """)
+
+
+def _validate_v2_before_v3(connection: sqlite3.Connection) -> None:
+    for required in (
+        "tasks",
+        "schedules",
+        "automation_days",
+        "automation_tasks",
+        "automation_events",
+        "mail_outbox",
+        "worker_lease",
+        "worker_health",
+    ):
+        if not _table_exists(connection, required):
+            raise ValueError(
+                f"Migration aborted: missing expected v2 table {required!r}. Restore from backup."
+            )
+    _validate_legacy_data(connection)
+
+
+def _migrate_v2_to_v3(connection: sqlite3.Connection, now_iso: str) -> None:
+    _validate_v2_before_v3(connection)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS inbound_messages (
+            id TEXT PRIMARY KEY,
+            mailbox_account TEXT NOT NULL CHECK(length(trim(mailbox_account)) > 0),
+            provider_message_id TEXT NOT NULL CHECK(length(trim(provider_message_id)) > 0),
+            provider_thread_id TEXT NOT NULL CHECK(length(trim(provider_thread_id)) > 0),
+            schedule_id TEXT REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            local_date TEXT,
+            rfc_message_id TEXT,
+            in_reply_to TEXT,
+            references_header TEXT,
+            sender_email TEXT NOT NULL CHECK(length(trim(sender_email)) > 0),
+            recipient_email TEXT,
+            provider_internal_date_utc TEXT NOT NULL,
+            discovered_at_utc TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            reply_excerpt TEXT,
+            state TEXT NOT NULL DEFAULT 'received'
+                CHECK(state IN (
+                    'received',
+                    'processing',
+                    'applied',
+                    'noop',
+                    'rejected',
+                    'ambiguous',
+                    'retry',
+                    'late',
+                    'dead'
+                )),
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+            next_attempt_utc TEXT,
+            lease_owner TEXT,
+            lease_token TEXT,
+            lease_expires_utc TEXT,
+            processed_at_utc TEXT,
+            reason_code TEXT,
+            reason_detail TEXT,
+            UNIQUE(mailbox_account, provider_message_id)
+        )
+    """)
+
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_inbound_state_due
+        ON inbound_messages(state, next_attempt_utc, provider_internal_date_utc, provider_message_id)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_inbound_sched
+        ON inbound_messages(schedule_id, state)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_inbound_lease
+        ON inbound_messages(state, lease_expires_utc)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_inbound_content_hash
+        ON inbound_messages(schedule_id, content_hash)
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS feedback_events (
+            id TEXT PRIMARY KEY,
+            inbound_id TEXT NOT NULL REFERENCES inbound_messages(id) ON DELETE RESTRICT,
+            schedule_id TEXT NOT NULL REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+            local_date TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'partially_completed', 'incomplete')),
+            feedback_note TEXT,
+            evidence_quote TEXT,
+            source_internal_date_utc TEXT NOT NULL,
+            source_provider_message_id TEXT NOT NULL,
+            received_at_utc TEXT NOT NULL,
+            applied_at_utc TEXT NOT NULL,
+            event_disposition TEXT NOT NULL CHECK(event_disposition IN ('applied', 'noop', 'stale_ignored')),
+            before_status TEXT NOT NULL,
+            before_feedback TEXT,
+            after_status TEXT NOT NULL,
+            after_feedback TEXT,
+            UNIQUE(inbound_id, task_id)
+        )
+    """)
+
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_feedback_events_sched
+        ON feedback_events(schedule_id, applied_at_utc)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_feedback_events_task
+        ON feedback_events(task_id, source_internal_date_utc, source_provider_message_id)
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS task_feedback_cursors (
+            task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE RESTRICT,
+            schedule_id TEXT NOT NULL REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            last_inbound_id TEXT NOT NULL REFERENCES inbound_messages(id) ON DELETE RESTRICT,
+            last_internal_date_utc TEXT NOT NULL,
+            last_provider_message_id TEXT NOT NULL,
+            last_outcome TEXT NOT NULL CHECK(last_outcome IN ('completed', 'partially_completed', 'incomplete')),
+            last_normalized_note TEXT NOT NULL DEFAULT '',
+            updated_at_utc TEXT NOT NULL
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS automation_preferences (
+            pref_key TEXT PRIMARY KEY,
+            pref_value TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        )
+    """)
+
+    _create_v3_triggers(connection)
+
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO schema_migrations (version, applied_at, notes)
+        VALUES (?, ?, ?)
+        """,
+        (3, now_iso, "Phase 5 schema v3: inbound messages, immutable feedback audit, cursors and consent"),
+    )
+    connection.execute("PRAGMA user_version = 3")
+
+
 def run_migrations(
     connection: sqlite3.Connection,
     *,
@@ -740,6 +949,9 @@ def run_migrations(
             if current_version == 1:
                 _migrate_v1_to_v2(connection, now_iso)
                 current_version = 2
+            if current_version == 2:
+                _migrate_v2_to_v3(connection, now_iso)
+                current_version = 3
             connection.commit()
         except Exception:
             if connection.in_transaction:

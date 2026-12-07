@@ -11,12 +11,15 @@ from database.connection import initialize_database
 from integrations.fake_mail import FakeMailTransport
 from integrations.gmail_client import GmailClient, MailTransport
 from repositories.automation_repository import AutomationRepository
+from repositories.feedback_repository import FeedbackRepository
 from repositories.mail_repository import MailRepository
 from repositories.planning_repository import PlanningRepository
 from repositories.receipt_repository import ReceiptRepository
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
 from services.automation_service import AutomationService
+from services.feedback_interpreter import FeedbackInterpreter
+from services.feedback_service import FeedbackService
 from services.outbox_service import OutboxService
 from services.schedule_service import ScheduleService
 from services.scheduling_engine import SchedulingEngine
@@ -33,10 +36,12 @@ class AppServices:
     receipt_repository: ReceiptRepository
     automation_repository: AutomationRepository
     mail_repository: MailRepository
+    feedback_repository: FeedbackRepository
     task_service: TaskService
     schedule_service: ScheduleService
     automation_service: AutomationService
     outbox_service: OutboxService
+    feedback_service: FeedbackService
     automation_settings: AutomationSettings
 
 
@@ -75,6 +80,7 @@ def create_app_services(
     receipt_repo = ReceiptRepository(db_path=resolved_db)
     auto_repo = AutomationRepository(db_path=resolved_db)
     mail_repo = MailRepository(db_path=resolved_db)
+    feedback_repo = FeedbackRepository(db_path=resolved_db)
     engine = SchedulingEngine()
 
     automation_service = AutomationService(
@@ -82,6 +88,7 @@ def create_app_services(
         mail_repository=mail_repo,
         schedule_repository=sched_repo,
         receipt_repository=receipt_repo,
+        feedback_repository=feedback_repo,
         settings=automation_settings,
         clock=effective_clock,
         db_path=resolved_db,
@@ -90,6 +97,15 @@ def create_app_services(
         mail_repository=mail_repo,
         automation_repository=auto_repo,
         receipt_repository=receipt_repo,
+        settings=automation_settings,
+        clock=effective_clock,
+        db_path=resolved_db,
+    )
+    feedback_service = FeedbackService(
+        automation_repository=auto_repo,
+        feedback_repository=feedback_repo,
+        task_repository=task_repo,
+        interpreter=FeedbackInterpreter(),
         settings=automation_settings,
         clock=effective_clock,
         db_path=resolved_db,
@@ -123,10 +139,12 @@ def create_app_services(
         receipt_repository=receipt_repo,
         automation_repository=auto_repo,
         mail_repository=mail_repo,
+        feedback_repository=feedback_repo,
         task_service=task_service,
         schedule_service=schedule_service,
         automation_service=automation_service,
         outbox_service=outbox_service,
+        feedback_service=feedback_service,
         automation_settings=effective_settings,
     )
 
@@ -138,6 +156,7 @@ def create_worker_runtime(
     init_db: bool = True,
     settings: AutomationSettings | None = None,
     mail_transport: MailTransport | None = None,
+    feedback_model: object | None = None,
     owner_id: str | None = None,
 ) -> WorkerRuntime:
     effective_settings = settings or AutomationSettings.from_env(db_path=db_path)
@@ -153,5 +172,6 @@ def create_worker_runtime(
         settings=effective_settings,
         clock=effective_clock,
         mail_transport=transport,
+        feedback_model=feedback_model,
         owner_id=owner_id,
     )
