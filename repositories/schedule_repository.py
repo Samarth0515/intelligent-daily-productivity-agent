@@ -180,3 +180,64 @@ class ScheduleRepository:
             raise StaleDraftError("Schedule confirmation failed due to a concurrent update.")
 
         return schedule, False
+
+    def mark_ended(
+        self,
+        schedule_date: date,
+        expected_schedule_id: str,
+        *,
+        connection: Connection | None = None,
+    ) -> tuple[Schedule, bool]:
+        """Transition a confirmed schedule to ended without mutating any snapshot contents.
+
+        Returns (schedule, already_ended).
+        """
+        if connection is None:
+            with write_connection(self.db_path) as conn:
+                return self.mark_ended(
+                    schedule_date,
+                    expected_schedule_id,
+                    connection=conn,
+                )
+
+        schedule = self.get_by_date(schedule_date, connection)
+        if schedule is None:
+            raise NotFoundError(
+                "No schedule exists for the requested date.",
+                code=ErrorCode.SCHEDULE_NOT_FOUND,
+            )
+
+        if schedule.id != expected_schedule_id:
+            raise ScheduleLockedError(
+                "Schedule ID mismatch when attempting to mark schedule ended."
+            )
+
+        if schedule.status == ScheduleStatus.ENDED:
+            return schedule, True
+
+        if schedule.status != ScheduleStatus.CONFIRMED:
+            raise ScheduleLockedError(
+                "Only confirmed schedules can transition to ended."
+            )
+
+        schedule.status = ScheduleStatus.ENDED
+        payload_json = schedule.model_dump_json(exclude={"legacy_unverified"})
+
+        cursor = connection.execute(
+            """
+            UPDATE schedules
+            SET status = 'ended', schedule_json = ?
+            WHERE id = ? AND schedule_date = ? AND status = 'confirmed'
+            """,
+            (
+                payload_json,
+                schedule.id,
+                schedule_date.isoformat(),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ScheduleLockedError(
+                "Schedule could not transition to ended due to concurrent state change."
+            )
+
+        return schedule, False

@@ -10,7 +10,7 @@ from models.task import Task
 from utils.clock import Clock, SystemClock
 from utils.time_parser import format_time_hms
 
-LATEST_SCHEMA_VERSION = 1
+LATEST_SCHEMA_VERSION = 2
 
 _KNOWN_TRIGGERS = (
     "lock_tasks_insert",
@@ -18,12 +18,17 @@ _KNOWN_TRIGGERS = (
     "lock_tasks_delete",
     "lock_tasks_immutable_identity",
     "lock_tasks_structural_update",
+    "lock_tasks_frozen_update",
     "invalidate_draft_insert",
     "invalidate_draft_update",
     "invalidate_draft_delete",
     "lock_schedules_insert",
     "lock_schedules_update",
     "lock_schedules_delete",
+    "lock_automation_days_update",
+    "lock_automation_days_delete",
+    "lock_automation_tasks_update",
+    "lock_automation_tasks_delete",
 )
 
 
@@ -402,6 +407,304 @@ def _migrate_v0_to_v1(connection: sqlite3.Connection, now_iso: str) -> None:
     connection.execute("PRAGMA user_version = 1")
 
 
+def _create_v2_triggers(connection: sqlite3.Connection) -> None:
+    """Install complete v2 trigger set (v1 structural locks + v2 freeze/ended/snapshot guards)."""
+    _create_v1_triggers(connection)
+
+    # Tighten confirmed -> ended schedule transition: only status may change in JSON.
+    connection.execute("DROP TRIGGER IF EXISTS lock_schedules_update")
+    connection.execute("""
+        CREATE TRIGGER lock_schedules_update
+        BEFORE UPDATE ON schedules
+        WHEN (
+            OLD.status = 'ended'
+            OR (OLD.status = 'confirmed' AND NEW.status != 'ended')
+            OR (
+                OLD.status = 'confirmed'
+                AND NEW.status = 'ended'
+                AND (
+                    NEW.id != OLD.id
+                    OR NEW.schedule_date != OLD.schedule_date
+                    OR NEW.legacy_unverified != OLD.legacy_unverified
+                    OR json(NEW.schedule_json) != json(json_set(OLD.schedule_json, '$.status', 'ended'))
+                )
+            )
+            OR (NEW.status = 'confirmed' AND NEW.legacy_unverified != 0)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Locked or unverified schedule transition is forbidden.');
+        END
+    """)
+
+    # Block task status/feedback updates once the automation day is frozen.
+    connection.execute("""
+        CREATE TRIGGER lock_tasks_frozen_update
+        BEFORE UPDATE ON tasks
+        WHEN (
+            NEW.status != OLD.status
+            OR COALESCE(NEW.feedback, '') != COALESCE(OLD.feedback, '')
+            OR (NEW.feedback IS NULL) != (OLD.feedback IS NULL)
+            OR NEW.updated_at != OLD.updated_at
+        )
+        AND EXISTS (
+            SELECT 1 FROM automation_days
+            WHERE local_date = OLD.task_date
+            AND frozen_at IS NOT NULL
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Automation day is frozen; task status and feedback cannot be modified.');
+        END
+    """)
+
+    # Protect automation_days immutable fields and freeze markers.
+    connection.execute("""
+        CREATE TRIGGER lock_automation_days_delete
+        BEFORE DELETE ON automation_days
+        BEGIN
+            SELECT RAISE(ABORT, 'Automation day snapshots cannot be deleted.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_automation_days_update
+        BEFORE UPDATE ON automation_days
+        WHEN (
+            NEW.schedule_id != OLD.schedule_id
+            OR NEW.local_date != OLD.local_date
+            OR NEW.timezone != OLD.timezone
+            OR NEW.activated_at != OLD.activated_at
+            OR NEW.cutoff_utc != OLD.cutoff_utc
+            OR NEW.last_task_end_utc != OLD.last_task_end_utc
+            OR NEW.transport_mode != OLD.transport_mode
+            OR NEW.sender_account != OLD.sender_account
+            OR NEW.recipient_email != OLD.recipient_email
+            OR NEW.feature_level != OLD.feature_level
+            OR NEW.correlation_marker != OLD.correlation_marker
+            OR (
+                OLD.frozen_at IS NOT NULL
+                AND (NEW.frozen_at IS NULL OR NEW.frozen_at != OLD.frozen_at)
+            )
+            OR (OLD.enrollment_status = 'frozen' AND NEW.enrollment_status != 'frozen')
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Automation day immutable fields and freeze markers cannot be altered.');
+        END
+    """)
+
+    # Protect automation_tasks frozen snapshots.
+    connection.execute("""
+        CREATE TRIGGER lock_automation_tasks_update
+        BEFORE UPDATE ON automation_tasks
+        BEGIN
+            SELECT RAISE(ABORT, 'Frozen automation task snapshots are immutable.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_automation_tasks_delete
+        BEFORE DELETE ON automation_tasks
+        BEGIN
+            SELECT RAISE(ABORT, 'Frozen automation task snapshots cannot be deleted.');
+        END
+    """)
+
+
+def _validate_v1_before_v2(connection: sqlite3.Connection) -> None:
+    """Ensure required v1 tables and rows are valid before upgrading to v2."""
+    for required in ("tasks", "schedules", "planning_days", "operation_receipts", "schema_migrations"):
+        if not _table_exists(connection, required):
+            raise ValueError(
+                f"Migration aborted: missing expected v1 table {required!r}. Restore from backup."
+            )
+    _validate_legacy_data(connection)
+
+
+def _migrate_v1_to_v2(connection: sqlite3.Connection, now_iso: str) -> None:
+    _validate_v1_before_v2(connection)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS automation_days (
+            schedule_id TEXT PRIMARY KEY REFERENCES schedules(id) ON DELETE RESTRICT,
+            local_date TEXT NOT NULL UNIQUE,
+            timezone TEXT NOT NULL CHECK(length(trim(timezone)) > 0),
+            activated_at TEXT NOT NULL,
+            cutoff_utc TEXT NOT NULL,
+            last_task_end_utc TEXT NOT NULL,
+            transport_mode TEXT NOT NULL CHECK(transport_mode IN ('fake', 'gmail')),
+            sender_account TEXT NOT NULL CHECK(length(trim(sender_account)) > 0),
+            recipient_email TEXT NOT NULL CHECK(length(trim(recipient_email)) > 0),
+            feature_level INTEGER NOT NULL DEFAULT 4 CHECK(feature_level IN (4, 5, 6)),
+            enrollment_status TEXT NOT NULL DEFAULT 'active'
+                CHECK(enrollment_status IN ('active', 'frozen', 'disabled')),
+            frozen_at TEXT,
+            freeze_reason TEXT,
+            correlation_marker TEXT NOT NULL CHECK(length(trim(correlation_marker)) > 0)
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS automation_tasks (
+            id TEXT PRIMARY KEY,
+            schedule_id TEXT NOT NULL REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+            task_order INTEGER NOT NULL CHECK(task_order >= 0),
+            task_name TEXT NOT NULL CHECK(length(trim(task_name)) > 0),
+            duration_minutes INTEGER NOT NULL CHECK(duration_minutes > 0 AND duration_minutes <= 1440),
+            start_time_local TEXT NOT NULL,
+            end_time_local TEXT NOT NULL,
+            start_time_utc TEXT NOT NULL,
+            end_time_utc TEXT NOT NULL,
+            is_preferred INTEGER NOT NULL CHECK(is_preferred IN (0, 1)),
+            UNIQUE(schedule_id, task_id),
+            UNIQUE(schedule_id, task_order)
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS automation_events (
+            id TEXT PRIMARY KEY,
+            event_key TEXT NOT NULL UNIQUE,
+            schedule_id TEXT NOT NULL REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            local_date TEXT NOT NULL,
+            task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
+            event_kind TEXT NOT NULL CHECK(
+                event_kind IN (
+                    'TASK_END',
+                    'TASK_START',
+                    'REMINDER',
+                    'FINAL_FEEDBACK_REQUEST',
+                    'DAY_CUTOFF'
+                )
+            ),
+            due_at_utc TEXT NOT NULL,
+            priority INTEGER NOT NULL CHECK(priority >= 0),
+            state TEXT NOT NULL DEFAULT 'pending'
+                CHECK(state IN ('pending', 'leased', 'done', 'skipped', 'failed')),
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+            next_attempt_utc TEXT,
+            lease_owner TEXT,
+            lease_token TEXT,
+            lease_expires_utc TEXT,
+            processed_at_utc TEXT,
+            error_code TEXT,
+            error_detail TEXT
+        )
+    """)
+
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_automation_events_due
+        ON automation_events(state, due_at_utc, priority, event_key)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_automation_events_sched
+        ON automation_events(schedule_id, state)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_automation_events_lease
+        ON automation_events(state, lease_expires_utc)
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS mail_outbox (
+            id TEXT PRIMARY KEY,
+            message_key TEXT NOT NULL UNIQUE,
+            schedule_id TEXT NOT NULL REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            local_date TEXT NOT NULL,
+            event_id TEXT REFERENCES automation_events(id) ON DELETE RESTRICT,
+            mail_kind TEXT NOT NULL CHECK(mail_kind IN ('REMINDER', 'FINAL_FEEDBACK_REQUEST')),
+            transport_mode TEXT NOT NULL CHECK(transport_mode IN ('fake', 'gmail')),
+            sender_account TEXT NOT NULL CHECK(length(trim(sender_account)) > 0),
+            recipient_email TEXT NOT NULL CHECK(length(trim(recipient_email)) > 0),
+            subject TEXT NOT NULL CHECK(length(trim(subject)) > 0),
+            body_text TEXT NOT NULL CHECK(length(trim(body_text)) > 0),
+            rfc_message_id TEXT NOT NULL UNIQUE,
+            correlation_marker TEXT NOT NULL,
+            task_id TEXT,
+            not_after_utc TEXT,
+            created_at_utc TEXT NOT NULL,
+            due_at_utc TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'queued'
+                CHECK(state IN ('queued', 'sending', 'sent', 'retry', 'unknown', 'dead', 'skipped')),
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+            next_attempt_utc TEXT,
+            lease_owner TEXT,
+            lease_token TEXT,
+            lease_expires_utc TEXT,
+            provider_message_id TEXT,
+            provider_thread_id TEXT,
+            sent_at_utc TEXT,
+            last_error_code TEXT,
+            last_error_detail TEXT,
+            updated_at_utc TEXT NOT NULL
+        )
+    """)
+
+    connection.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_provider_msg_id
+        ON mail_outbox(provider_message_id)
+        WHERE provider_message_id IS NOT NULL
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_due
+        ON mail_outbox(state, due_at_utc, next_attempt_utc, created_at_utc)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_sched
+        ON mail_outbox(schedule_id, state)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_lease
+        ON mail_outbox(state, lease_expires_utc)
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS worker_lease (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            owner_id TEXT,
+            fencing_token INTEGER NOT NULL DEFAULT 0 CHECK(fencing_token >= 0),
+            acquired_at_utc TEXT,
+            expires_at_utc TEXT,
+            last_heartbeat_utc TEXT,
+            released_at_utc TEXT
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS worker_health (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            worker_status TEXT NOT NULL DEFAULT 'idle'
+                CHECK(worker_status IN ('idle', 'running', 'auth_required', 'stopped', 'error')),
+            owner_id TEXT,
+            fencing_token INTEGER NOT NULL DEFAULT 0 CHECK(fencing_token >= 0),
+            transport_mode TEXT,
+            database_path_hint TEXT,
+            timezone_name TEXT,
+            last_tick_started_utc TEXT,
+            last_tick_finished_utc TEXT,
+            last_success_utc TEXT,
+            last_error_code TEXT,
+            last_error_detail TEXT,
+            ticks_total INTEGER NOT NULL DEFAULT 0 CHECK(ticks_total >= 0),
+            events_processed_total INTEGER NOT NULL DEFAULT 0 CHECK(events_processed_total >= 0),
+            emails_sent_total INTEGER NOT NULL DEFAULT 0 CHECK(emails_sent_total >= 0),
+            emails_skipped_total INTEGER NOT NULL DEFAULT 0 CHECK(emails_skipped_total >= 0),
+            emails_failed_total INTEGER NOT NULL DEFAULT 0 CHECK(emails_failed_total >= 0),
+            updated_at_utc TEXT
+        )
+    """)
+
+    _create_v2_triggers(connection)
+
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO schema_migrations (version, applied_at, notes)
+        VALUES (?, ?, ?)
+        """,
+        (2, now_iso, "Phase 4 schema v2: automation, outbox, worker lease and freeze guards"),
+    )
+    connection.execute("PRAGMA user_version = 2")
+
+
 def run_migrations(
     connection: sqlite3.Connection,
     *,
@@ -426,12 +729,17 @@ def run_migrations(
                 has_schedules = _table_exists(connection, "schedules")
                 if has_tasks and has_schedules:
                     _migrate_v0_to_v1(connection, now_iso)
+                    current_version = 1
                 elif not has_tasks and not has_schedules:
                     _apply_v1_fresh(connection, now_iso)
+                    current_version = 1
                 else:
                     raise ValueError(
                         "Migration aborted: partial legacy schema detected. Restore from backup."
                     )
+            if current_version == 1:
+                _migrate_v1_to_v2(connection, now_iso)
+                current_version = 2
             connection.commit()
         except Exception:
             if connection.in_transaction:

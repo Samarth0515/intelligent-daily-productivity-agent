@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.errors import (
     MissingInformationError,
@@ -18,13 +19,17 @@ from models.schedule import (
     ScheduleRequest,
     ScheduleStatus,
 )
+from repositories.automation_repository import AutomationRepository
 from repositories.planning_repository import PlanningRepository
 from repositories.receipt_repository import ReceiptRepository, canonical_request_hash
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
 from services.scheduling_engine import SchedulingEngine, build_preferred_slots_from_tasks
-from utils.clock import Clock, SystemClock, local_date_time_to_utc
+from utils.clock import Clock, SystemClock, format_utc_iso, local_date_time_to_utc
 from utils.time_parser import format_time_hhmm, parse_time
+
+if TYPE_CHECKING:
+    from services.automation_service import AutomationService
 
 
 class ScheduleService:
@@ -36,6 +41,8 @@ class ScheduleService:
         task_repository: TaskRepository | None = None,
         planning_repository: PlanningRepository | None = None,
         receipt_repository: ReceiptRepository | None = None,
+        automation_repository: AutomationRepository | None = None,
+        automation_service: AutomationService | None = None,
         clock: Clock | None = None,
         db_path: Path | str | None = None,
     ):
@@ -45,6 +52,10 @@ class ScheduleService:
         self.task_repository = task_repository or TaskRepository(db_path=self.db_path)
         self.planning_repository = planning_repository or PlanningRepository(db_path=self.db_path)
         self.receipt_repository = receipt_repository or ReceiptRepository(db_path=self.db_path)
+        self.automation_repository = automation_repository or AutomationRepository(
+            db_path=self.db_path
+        )
+        self.automation_service = automation_service
         self.clock = clock or SystemClock()
 
     def _resolve_window_endpoints(
@@ -251,22 +262,32 @@ class ScheduleService:
         *,
         expected_date: date | None = None,
         operation_id: str | None = None,
+        enroll_automation: bool | None = None,
     ) -> tuple[Schedule, bool]:
-        """Confirm a reviewed draft schedule; returns (schedule, already_confirmed)."""
+        """Confirm a reviewed draft schedule; optionally enroll automation atomically."""
         today = expected_date or self.clock.today()
         if today != self.clock.today():
             raise StaleDraftError(
                 "This schedule belongs to a previous day and can no longer be confirmed."
             )
 
+        if enroll_automation is None:
+            should_enroll = (
+                self.automation_service is not None
+                and self.automation_service.should_auto_enroll_on_confirm()
+            )
+        else:
+            should_enroll = bool(enroll_automation)
+
         now_utc = self.clock.now_utc()
-        req_hash = canonical_request_hash(
-            {
-                "op": "confirm_schedule",
-                "date": today.isoformat(),
-                "schedule_id": schedule_id,
-            }
-        )
+        hash_payload = {
+            "op": "confirm_schedule",
+            "date": today.isoformat(),
+            "schedule_id": schedule_id,
+        }
+        if should_enroll:
+            hash_payload["enroll_automation"] = True
+        req_hash = canonical_request_hash(hash_payload)
 
         with write_connection(self.db_path) as connection:
             if operation_id:
@@ -314,6 +335,22 @@ class ScheduleService:
                 connection=connection,
             )
 
+            if should_enroll:
+                from services.automation_service import AutomationService
+
+                auto_svc = self.automation_service or AutomationService(
+                    automation_repository=self.automation_repository,
+                    schedule_repository=self.repository,
+                    receipt_repository=self.receipt_repository,
+                    clock=self.clock,
+                    db_path=self.db_path,
+                )
+                auto_svc.activate_schedule_in_txn(
+                    confirmed,
+                    connection=connection,
+                    now_utc=now_utc,
+                )
+
             if operation_id:
                 self.receipt_repository.save_receipt(
                     operation_id=operation_id,
@@ -334,11 +371,43 @@ class ScheduleService:
         self,
         schedule_date: date | None = None,
     ) -> dict | None:
-        """Read-only Phase 4 handoff API returning confirmed schedule + UTC times."""
+        """Read-only Phase 4 handoff API returning confirmed schedule + UTC times (frozen if enrolled)."""
         target_date = schedule_date or self.clock.today()
-        schedule = self.repository.get_by_date(target_date)
-        if schedule is None or schedule.status != ScheduleStatus.CONFIRMED:
-            return None
+        with read_connection(self.db_path) as conn:
+            schedule = self.repository.get_by_date(target_date, conn)
+            if schedule is None or schedule.status != ScheduleStatus.CONFIRMED:
+                return None
+
+            activated_day = self.automation_repository.get_day_by_schedule_id(
+                schedule.id, conn
+            )
+            if activated_day is not None:
+                snapshots = self.automation_repository.get_tasks_for_schedule(
+                    schedule.id, conn
+                )
+                return {
+                    "schedule_id": schedule.id,
+                    "schedule_date": schedule.schedule_date.isoformat(),
+                    "timezone": activated_day.timezone,
+                    "confirmed_at_utc": (
+                        format_utc_iso(schedule.confirmed_at)
+                        if schedule.confirmed_at
+                        else None
+                    ),
+                    "tasks": [
+                        {
+                            "task_id": snap.task_id,
+                            "task_name": snap.task_name,
+                            "start_time_local": format_time_hhmm(snap.start_time_local),
+                            "end_time_local": format_time_hhmm(snap.end_time_local),
+                            "start_time_utc": format_utc_iso(snap.start_time_utc),
+                            "end_time_utc": format_utc_iso(snap.end_time_utc),
+                            "duration_minutes": snap.duration_minutes,
+                            "is_preferred": snap.is_preferred,
+                        }
+                        for snap in snapshots
+                    ],
+                }
 
         tz_name = self.clock.timezone_name
         return {
@@ -366,3 +435,48 @@ class ScheduleService:
                 for item in schedule.tasks
             ],
         }
+
+    def get_activated_schedule_snapshot(
+        self,
+        schedule_date: date | None = None,
+    ) -> dict | None:
+        """Return confirmed or ended activated schedule snapshot from frozen automation tables."""
+        target_date = schedule_date or self.clock.today()
+        with read_connection(self.db_path) as conn:
+            day = self.automation_repository.get_day_by_date(target_date, conn)
+            if day is None:
+                return None
+            schedule = self.repository.get_by_date(target_date, conn)
+            if schedule is None or schedule.status not in {
+                ScheduleStatus.CONFIRMED,
+                ScheduleStatus.ENDED,
+            }:
+                return None
+            snapshots = self.automation_repository.get_tasks_for_schedule(
+                day.schedule_id, conn
+            )
+            return {
+                "schedule_id": day.schedule_id,
+                "schedule_date": day.local_date.isoformat(),
+                "status": schedule.status.value,
+                "timezone": day.timezone,
+                "cutoff_utc": format_utc_iso(day.cutoff_utc),
+                "frozen_at_utc": (
+                    format_utc_iso(day.frozen_at) if day.frozen_at else None
+                ),
+                "feature_level": day.feature_level,
+                "transport_mode": day.transport_mode.value,
+                "tasks": [
+                    {
+                        "task_id": snap.task_id,
+                        "task_name": snap.task_name,
+                        "start_time_local": format_time_hhmm(snap.start_time_local),
+                        "end_time_local": format_time_hhmm(snap.end_time_local),
+                        "start_time_utc": format_utc_iso(snap.start_time_utc),
+                        "end_time_utc": format_utc_iso(snap.end_time_utc),
+                        "duration_minutes": snap.duration_minutes,
+                        "is_preferred": snap.is_preferred,
+                    }
+                    for snap in snapshots
+                ],
+            }

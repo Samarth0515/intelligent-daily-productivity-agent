@@ -90,12 +90,88 @@ class FixedClock:
         return time(hour=self._local_dt.hour, minute=self._local_dt.minute)
 
 
-def local_date_time_to_utc(
+def format_utc_iso(value: datetime) -> str:
+    """Format an aware datetime as fixed-precision UTC ISO text for lexicographic SQLite ordering."""
+    if value.tzinfo is None:
+        raise ValueError("Datetime must be timezone-aware for canonical UTC encoding.")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def parse_utc_iso(value: str | datetime) -> datetime:
+    """Parse an ISO timestamp string (or datetime) into an aware UTC datetime."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def validate_local_datetime_unambiguous(
     local_date: date,
     local_time: time,
     timezone_name: str | None = None,
 ) -> datetime:
-    """Convert a local naive minute-precision date+time to an aware UTC datetime."""
+    """Resolve a local date+time to an aware local datetime, rejecting DST gaps and folds."""
+    tz_name = timezone_name or get_timezone_name()
+    try:
+        zone = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Invalid timezone: {tz_name!r}") from exc
+
+    naive = datetime(
+        year=local_date.year,
+        month=local_date.month,
+        day=local_date.day,
+        hour=local_time.hour,
+        minute=local_time.minute,
+        second=local_time.second,
+    )
+    dt_fold0 = naive.replace(tzinfo=zone, fold=0)
+    dt_fold1 = naive.replace(tzinfo=zone, fold=1)
+
+    utc0 = dt_fold0.astimezone(timezone.utc)
+    utc1 = dt_fold1.astimezone(timezone.utc)
+    roundtrip0 = utc0.astimezone(zone)
+
+    # Nonexistent spring-forward time shifts wall clock upon UTC roundtrip
+    if (
+        roundtrip0.year != naive.year
+        or roundtrip0.month != naive.month
+        or roundtrip0.day != naive.day
+        or roundtrip0.hour != naive.hour
+        or roundtrip0.minute != naive.minute
+    ):
+        raise ValueError(
+            f"Local time {local_date.isoformat()} {local_time.strftime('%H:%M')} "
+            f"does not exist in timezone {tz_name!r} due to DST transition."
+        )
+
+    # Ambiguous fall-back time produces two distinct UTC instants for fold=0 and fold=1
+    if utc0 != utc1:
+        raise ValueError(
+            f"Local time {local_date.isoformat()} {local_time.strftime('%H:%M')} "
+            f"is ambiguous in timezone {tz_name!r} due to DST fallback."
+        )
+
+    return dt_fold0
+
+
+def local_date_time_to_utc(
+    local_date: date,
+    local_time: time,
+    timezone_name: str | None = None,
+    *,
+    reject_ambiguous_dst: bool = True,
+) -> datetime:
+    """Convert a local naive date+time to an aware UTC datetime."""
+    if reject_ambiguous_dst:
+        return validate_local_datetime_unambiguous(
+            local_date, local_time, timezone_name
+        ).astimezone(timezone.utc)
+
     tz_name = timezone_name or get_timezone_name()
     zone = ZoneInfo(tz_name)
     combined = datetime(
@@ -104,6 +180,17 @@ def local_date_time_to_utc(
         day=local_date.day,
         hour=local_time.hour,
         minute=local_time.minute,
+        second=local_time.second,
         tzinfo=zone,
     )
     return combined.astimezone(timezone.utc)
+
+
+def day_cutoff_utc(local_date: date, timezone_name: str | None = None) -> datetime:
+    """Return the exact exclusive 23:59:00 local cutoff instant in UTC."""
+    return local_date_time_to_utc(
+        local_date,
+        time(23, 59, 0),
+        timezone_name,
+        reject_ambiguous_dst=True,
+    )
