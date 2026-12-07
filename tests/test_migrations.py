@@ -124,8 +124,8 @@ def test_v0_to_v1_migration_preserves_confirmed_and_flags_legacy_draft(tmp_path,
     conn.close()
 
     # Run migration twice to verify idempotency (v0 -> v1 -> v2 -> v3)
-    assert initialize_database(db_file, clock=fixed_clock) == 3
-    assert initialize_database(db_file, clock=fixed_clock) == 3
+    assert initialize_database(db_file, clock=fixed_clock) == 4
+    assert initialize_database(db_file, clock=fixed_clock) == 4
 
     task_repo = TaskRepository(db_file)
     sched_repo = ScheduleRepository(db_file)
@@ -277,8 +277,8 @@ def test_v1_to_v2_migration_preserves_history_and_rejects_future_version(tmp_pat
     db_file = tmp_path / "v1_to_v2.db"
     hist_sched_id, hist_task_id = _create_v1_populated_db(db_file, fixed_clock)
 
-    assert initialize_database(db_file, clock=fixed_clock) == 3
-    assert initialize_database(db_file, clock=fixed_clock) == 3
+    assert initialize_database(db_file, clock=fixed_clock) == 4
+    assert initialize_database(db_file, clock=fixed_clock) == 4
 
     conn = sqlite3.connect(str(db_file))
     try:
@@ -299,10 +299,9 @@ def test_v1_to_v2_migration_preserves_history_and_rejects_future_version(tmp_pat
             "feedback_events",
             "task_feedback_cursors",
             "automation_preferences",
+            "daily_reports",
+            "report_versions",
         }.issubset(tables)
-        # Future Phase 6 report tables must not exist in v3
-        assert "daily_reports" not in tables
-        assert "report_versions" not in tables
 
         # Historical confirmed schedule is NOT auto-enrolled in automation_days
         assert conn.execute("SELECT COUNT(*) FROM automation_days").fetchone()[0] == 0
@@ -325,9 +324,9 @@ def test_v1_to_v2_migration_preserves_history_and_rejects_future_version(tmp_pat
     assert already is False
     assert ended.status == ScheduleStatus.ENDED
 
-    # Reject newer schema version > 3
+    # Reject newer schema version > 4
     conn2 = sqlite3.connect(str(db_file))
-    conn2.execute("PRAGMA user_version = 4")
+    conn2.execute("PRAGMA user_version = 5")
     conn2.commit()
     conn2.close()
     with pytest.raises(ValueError, match="newer than supported"):
@@ -445,7 +444,7 @@ def test_v2_to_v3_migration_preserves_level4_and_enforces_immutable_audit(tmp_pa
     conn.commit()
     conn.close()
 
-    assert initialize_database(db_file, clock=fixed_clock) == 3
+    assert initialize_database(db_file, clock=fixed_clock) == 4
 
     check = sqlite3.connect(str(db_file))
     check.execute("PRAGMA foreign_keys = ON")
@@ -488,5 +487,138 @@ def test_v2_to_v3_migration_preserves_level4_and_enforces_immutable_audit(tmp_pa
             check.execute("UPDATE feedback_events SET outcome = 'incomplete' WHERE id = 'fe-1'")
         with pytest.raises(sqlite3.IntegrityError, match="cannot be deleted"):
             check.execute("DELETE FROM feedback_events WHERE id = 'fe-1'")
+    finally:
+        check.close()
+
+
+def test_v3_to_v4_migration_preserves_l4_l5_and_enforces_report_immutability(tmp_path, fixed_clock):
+    from database.migrations import _apply_v1_fresh, _migrate_v1_to_v2, _migrate_v2_to_v3
+
+    db_file = tmp_path / "v3_to_v4.db"
+    now_iso = fixed_clock.now_utc().isoformat()
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA foreign_keys = ON")
+    _apply_v1_fresh(conn, now_iso)
+    _migrate_v1_to_v2(conn, now_iso)
+    _migrate_v2_to_v3(conn, now_iso)
+
+    v3_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "daily_reports" not in v3_tables
+    assert "report_versions" not in v3_tables
+
+    for idx, (sched_id, day_str, lvl) in enumerate((("sched-l4", "2026-12-03", 4), ("sched-l5", "2026-12-04", 5))):
+        task_id = f"t-l{lvl}"
+        conn.execute(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (task_id, f"Task L{lvl}", 60, day_str, "09:00:00", "pending", None, now_iso, now_iso),
+        )
+        sched = Schedule(
+            id=sched_id,
+            schedule_date=date.fromisoformat(day_str),
+            start_time=time(9, 0),
+            end_time=time(17, 0),
+            status=ScheduleStatus.CONFIRMED,
+            preferred_slots=[PreferredSlot(task_id=task_id, start_time=time(9, 0))],
+            tasks=[
+                ScheduledTask(
+                    task_id=task_id,
+                    task_name=f"Task L{lvl}",
+                    start_time=time(9, 0),
+                    end_time=time(10, 0),
+                    duration_minutes=60,
+                    is_preferred=True,
+                )
+            ],
+            confirmed_at=fixed_clock.now_utc(),
+        )
+        conn.execute(
+            "INSERT INTO schedules VALUES (?, ?, 'draft', ?, 0)",
+            (sched_id, day_str, sched.model_dump_json(exclude={"legacy_unverified"}).replace('"confirmed"', '"draft"')),
+        )
+        conn.execute(
+            "UPDATE schedules SET status = 'confirmed', schedule_json = ? WHERE id = ?",
+            (sched.model_dump_json(exclude={"legacy_unverified"}), sched_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO automation_days VALUES (
+                ?, ?, 'Asia/Kolkata', ?, ?, ?, 'fake', 'agent@local.test', 'user@local.test',
+                ?, 'active', NULL, NULL, ?
+            )
+            """,
+            (sched_id, day_str, now_iso, f"{day_str}T18:29:00+00:00", f"{day_str}T04:30:00+00:00", lvl, f"PDAY-L{lvl}-{idx}"),
+        )
+    conn.execute(
+        """
+        INSERT INTO mail_outbox (
+            id, message_key, schedule_id, local_date, event_id, mail_kind,
+            transport_mode, sender_account, recipient_email, subject, body_text,
+            rfc_message_id, correlation_marker, task_id, not_after_utc,
+            created_at_utc, due_at_utc, state, attempts, updated_at_utc
+        ) VALUES (
+            'out-1', 'mk-1', 'sched-l5', '2026-12-04', NULL, 'REMINDER',
+            'fake', 'agent@local.test', 'user@local.test', 'Sub', 'Body',
+            '<mk-1@local.test>', 'PDAY-L5-1', 't-l5', NULL, ?, ?, 'sent', 1, ?
+        )
+        """,
+        (now_iso, now_iso, now_iso),
+    )
+    conn.commit()
+    conn.close()
+
+    assert initialize_database(db_file, clock=fixed_clock) == 4
+
+    check = sqlite3.connect(str(db_file))
+    check.execute("PRAGMA foreign_keys = ON")
+    try:
+        lvl4 = check.execute("SELECT feature_level FROM automation_days WHERE schedule_id = 'sched-l4'").fetchone()[0]
+        lvl5 = check.execute("SELECT feature_level FROM automation_days WHERE schedule_id = 'sched-l5'").fetchone()[0]
+        assert lvl4 == 4
+        assert lvl5 == 5
+        row_out = check.execute("SELECT message_key, report_version FROM mail_outbox WHERE id = 'out-1'").fetchone()
+        assert row_out[0] == "mk-1" and row_out[1] is None
+
+        # Verify report immutability & finalization triggers
+        check.execute(
+            """
+            INSERT INTO daily_reports VALUES (
+                'sched-l5', '2026-12-04', 'generated', 1, '0123456789abcdef',
+                '2026-12-04T18:29:00+00:00', NULL, ?, ?
+            )
+            """,
+            (now_iso, now_iso),
+        )
+        check.execute(
+            """
+            INSERT INTO report_versions VALUES (
+                'rv-1', 'sched-l5', '2026-12-04', 1, 0, 'last_task_end_ready', '0123456789abcdef',
+                '{}', 'Summary text', '[]', 'deterministic', NULL, '[]', ?
+            )
+            """,
+            (now_iso,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            check.execute("UPDATE report_versions SET narrative_summary = 'Mutated' WHERE id = 'rv-1'")
+        with pytest.raises(sqlite3.IntegrityError, match="cannot be deleted"):
+            check.execute("DELETE FROM report_versions WHERE id = 'rv-1'")
+        with pytest.raises(sqlite3.IntegrityError, match="cannot be deleted"):
+            check.execute("DELETE FROM daily_reports WHERE schedule_id = 'sched-l5'")
+
+        check.execute(
+            "UPDATE daily_reports SET state = 'finalized', finalized_at_utc = ? WHERE schedule_id = 'sched-l5'",
+            (now_iso,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            check.execute("UPDATE daily_reports SET state = 'generated' WHERE schedule_id = 'sched-l5'")
+        with pytest.raises(sqlite3.IntegrityError, match="finalized"):
+            check.execute(
+                """
+                INSERT INTO report_versions VALUES (
+                    'rv-2', 'sched-l5', '2026-12-04', 2, 1, 'cutoff_finalization', 'fedcba9876543210',
+                    '{}', 'Summary text 2', '[]', 'deterministic', NULL, '[]', ?
+                )
+                """,
+                (now_iso,),
+            )
     finally:
         check.close()

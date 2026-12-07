@@ -37,15 +37,20 @@ from core.execution import (
 from core.logging_utils import get_logger, log_event
 from core.tool_result import error_result, result_from_exception
 from prompts import PLANNING_SYSTEM_PROMPT
+from repositories.automation_repository import AutomationRepository
+from repositories.mail_repository import MailRepository
 from repositories.planning_repository import PlanningRepository
 from repositories.receipt_repository import ReceiptRepository
+from repositories.report_repository import ReportRepository
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
 from services.planning_session import PlanningSession
+from services.report_service import ReportService
 from services.schedule_service import ScheduleService
 from services.scheduling_engine import SchedulingEngine
 from services.task_service import TaskService
 from tools.planning_tools import build_planning_tools
+from tools.report_tools import build_report_tools
 from tools.schedule_tools import build_schedule_tools
 from tools.task_tools import build_task_tools
 from utils.clock import Clock, SystemClock
@@ -115,6 +120,7 @@ class ProductivityAgent:
         task_service: TaskService | None = None,
         schedule_service: ScheduleService | None = None,
         planning_session: PlanningSession | None = None,
+        report_service: ReportService | None = None,
         clock: Clock | None = None,
         db_path: Path | str | None = None,
         sleep_fn: SleepFn | None = None,
@@ -157,6 +163,15 @@ class ProductivityAgent:
             schedule_service=self.schedule_service,
             clock=self.clock,
         )
+        self.report_service = report_service or ReportService(
+            automation_repository=AutomationRepository(db_path=self.db_path),
+            report_repository=ReportRepository(db_path=self.db_path),
+            task_repository=task_repo,
+            schedule_repository=sched_repo,
+            mail_repository=MailRepository(db_path=self.db_path),
+            clock=self.clock,
+            db_path=self.db_path,
+        )
 
         self.tools = [
             *build_task_tools(self.task_service),
@@ -166,6 +181,7 @@ class ProductivityAgent:
                 clock=self.clock,
             ),
             *build_planning_tools(self.planning_session),
+            *build_report_tools(self.report_service),
         ]
         self.tool_registry = {t.name: t for t in self.tools}
 

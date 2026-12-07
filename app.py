@@ -1,4 +1,4 @@
-"""Streamlit UI for the Intelligent Daily Productivity Agent (Phase 4)."""
+"""Streamlit UI for the Intelligent Daily Productivity Agent (Phase 6)."""
 
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ if st.session_state.session_date != today:
     st.session_state.agent = ProductivityAgent(
         task_service=services.task_service,
         schedule_service=services.schedule_service,
+        report_service=services.report_service,
         clock=clock,
     )
     st.session_state.chat_history = []
@@ -59,6 +60,7 @@ if "agent" not in st.session_state:
     st.session_state.agent = ProductivityAgent(
         task_service=services.task_service,
         schedule_service=services.schedule_service,
+        report_service=services.report_service,
         clock=clock,
     )
 
@@ -74,7 +76,7 @@ if "last_retryable_turn" not in st.session_state:
 
 with st.sidebar:
     st.title("Productivity Agent")
-    st.caption(f"Phase 5 · {clock.timezone_name}")
+    st.caption(f"Phase 6 · {clock.timezone_name}")
     st.write(today.strftime("%A, %d %B %Y"))
     st.divider()
 
@@ -260,8 +262,8 @@ with dashboard_column:
             f"{format_time_12h(planning_window.end_time)}"
         )
 
-    task_tab, schedule_tab, automation_tab = st.tabs(
-        ["Task list", "Daily schedule", "Automation & Delivery"]
+    task_tab, schedule_tab, automation_tab, report_tab = st.tabs(
+        ["Task list", "Daily schedule", "Automation & Delivery", "Daily Report"]
     )
 
     with task_tab:
@@ -621,3 +623,98 @@ with dashboard_column:
                 for ev in audit_events
             ]
             st.dataframe(audit_rows, hide_index=True, width="stretch")
+
+    with report_tab:
+        report_overview = services.report_service.get_report_overview(today)
+        live_metrics = report_overview["live_metrics"]
+        report_state = report_overview["state"]
+        versions = report_overview["versions"]
+
+        st.markdown("**Live Daily Productivity Statistics (Deterministic)**")
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Completion Rate", live_metrics.completion_rate_pct)
+        r2.metric(
+            "Completed Tasks",
+            f"{live_metrics.completed_count}/{live_metrics.planned_count}",
+        )
+        r3.metric(
+            "Planned Min Completed",
+            f"{live_metrics.completed_planned_minutes}m",
+        )
+        r4.metric(
+            "Feedback Coverage",
+            live_metrics.confirmed_feedback_coverage_pct,
+        )
+        st.caption(
+            f"Planned minutes completed reflect scheduled durations of completed tasks only "
+            f"(not tracked focus time). Partially completed: {live_metrics.partially_completed_count}, "
+            f"Incomplete: {live_metrics.incomplete_count}, Unconfirmed: {live_metrics.unconfirmed_count}."
+        )
+
+        st.divider()
+        eff_report_llm = report_overview["report_llm_enabled_effective"]
+        rc1, rc2 = st.columns([2, 1])
+        with rc1:
+            st.write(
+                f"Optional Report LLM Narrative consent: "
+                f"**{'Enabled (strictly grounded)' if eff_report_llm else 'Disabled (deterministic narrative)'}**"
+            )
+        with rc2:
+            r_toggle_label = (
+                "Revoke Report LLM Consent"
+                if eff_report_llm
+                else "Grant Report LLM Consent"
+            )
+            if st.button(r_toggle_label, key="toggle_report_llm_consent"):
+                services.report_repository.set_report_llm_consent(
+                    not eff_report_llm,
+                    updated_at_utc=clock.now_utc(),
+                )
+                st.rerun()
+
+        st.divider()
+        st.markdown(f"**Daily Report State:** `{report_state.value}`")
+        if not versions:
+            st.info(
+                "No daily report version generated yet. Reports are created automatically after "
+                "your last scheduled task ends (with confirmed feedback or 15-minute grace) and "
+                "finalized at 23:59 local cutoff."
+            )
+        else:
+            version_numbers = [v.version for v in versions]
+            selected_ver_num = st.selectbox(
+                "Inspect report version",
+                options=version_numbers,
+                index=len(version_numbers) - 1,
+                format_func=lambda vn: f"v{vn}",
+                key="selected_report_version",
+            )
+            sel_overview = services.report_service.get_report_overview(
+                today, version=selected_ver_num
+            )
+            sel_ver = sel_overview["selected_version"]
+            sel_md = sel_overview["markdown"]
+
+            ver_rows = [
+                {
+                    "Version": f"v{v.version}",
+                    "Final": "Yes" if v.is_final_version else "No",
+                    "Reason": v.generation_reason.value,
+                    "Narrative Source": v.narrative_source,
+                    "Created (Local)": _format_local_dt(
+                        v.created_at_utc, clock.timezone_name
+                    ),
+                }
+                for v in versions
+            ]
+            st.dataframe(ver_rows, hide_index=True, width="stretch")
+
+            if sel_ver is not None and sel_md is not None:
+                st.markdown(sel_md)
+                st.download_button(
+                    "Download Report (.md)",
+                    data=sel_md,
+                    file_name=f"productivity_report_{today.isoformat()}_v{sel_ver.version}.md",
+                    mime="text/markdown",
+                    key=f"download_report_v{sel_ver.version}",
+                )

@@ -48,6 +48,9 @@ class ErrorCode(str, Enum):
     FEEDBACK_AMBIGUOUS = "FEEDBACK_AMBIGUOUS"
     FEEDBACK_CUTOFF = "FEEDBACK_CUTOFF"
 
+    # Phase 6 reporting error codes
+    REPORT_FINALIZED = "REPORT_FINALIZED"
+
 
 class AppError(ValueError):
     """Base typed application error inheriting from ValueError for clean boundary handling."""
@@ -305,6 +308,21 @@ class MailPermanentError(MailError):
     def __init__(self, message: str, *, details: dict[str, Any] | None = None):
         super().__init__(
             ErrorCode.MAIL_PERMANENT_FAILURE,
+            message,
+            details=details,
+            retryable=False,
+        )
+
+
+class ReportFinalizedError(AppError):
+    def __init__(
+        self,
+        message: str = "Today's daily report is already finalized and locked.",
+        *,
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(
+            ErrorCode.REPORT_FINALIZED,
             message,
             details=details,
             retryable=False,

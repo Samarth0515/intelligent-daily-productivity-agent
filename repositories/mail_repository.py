@@ -31,7 +31,7 @@ class MailRepository:
             INSERT OR IGNORE INTO mail_outbox (
                 id, message_key, schedule_id, local_date, event_id, mail_kind,
                 transport_mode, sender_account, recipient_email, subject, body_text,
-                rfc_message_id, correlation_marker, task_id, not_after_utc,
+                rfc_message_id, correlation_marker, task_id, report_version, not_after_utc,
                 created_at_utc, due_at_utc, state, attempts, next_attempt_utc,
                 lease_owner, lease_token, lease_expires_utc,
                 provider_message_id, provider_thread_id, sent_at_utc,
@@ -40,7 +40,7 @@ class MailRepository:
             VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
@@ -62,6 +62,7 @@ class MailRepository:
                 item.rfc_message_id,
                 item.correlation_marker,
                 item.task_id,
+                item.report_version,
                 format_utc_iso(item.not_after_utc) if item.not_after_utc else None,
                 format_utc_iso(item.created_at_utc),
                 format_utc_iso(item.due_at_utc),
@@ -179,12 +180,39 @@ class MailRepository:
             WHERE state IN ('queued', 'retry')
               AND due_at_utc <= ?
               AND (next_attempt_utc IS NULL OR next_attempt_utc <= ?)
-            ORDER BY due_at_utc ASC, created_at_utc ASC, id ASC
+            ORDER BY due_at_utc ASC, COALESCE(report_version, 0) ASC, created_at_utc ASC, id ASC
             LIMIT ?
             """,
             (now_str, now_str, limit),
         ).fetchall()
         return [_row_to_outbox(r) for r in rows]
+
+    def has_blocking_earlier_report_version(
+        self,
+        schedule_id: str,
+        report_version: int,
+        connection: Connection | None = None,
+    ) -> bool:
+        """Return True when an earlier DAILY_REPORT version is queued/sending/retry/unknown."""
+        if connection is None:
+            with read_connection(self.db_path) as conn:
+                return self.has_blocking_earlier_report_version(
+                    schedule_id, report_version, conn
+                )
+
+        row = connection.execute(
+            """
+            SELECT 1 FROM mail_outbox
+            WHERE schedule_id = ?
+              AND mail_kind = 'DAILY_REPORT'
+              AND report_version IS NOT NULL
+              AND report_version < ?
+              AND state IN ('queued', 'sending', 'retry', 'unknown')
+            LIMIT 1
+            """,
+            (schedule_id, report_version),
+        ).fetchone()
+        return row is not None
 
     def reclaim_expired_sending_to_unknown(
         self,

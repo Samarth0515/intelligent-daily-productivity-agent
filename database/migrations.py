@@ -10,7 +10,7 @@ from models.task import Task
 from utils.clock import Clock, SystemClock
 from utils.time_parser import format_time_hms
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 
 _KNOWN_TRIGGERS = (
     "lock_tasks_insert",
@@ -34,6 +34,11 @@ _KNOWN_TRIGGERS = (
     "lock_feedback_events_frozen_insert",
     "lock_task_feedback_cursors_frozen_insert",
     "lock_task_feedback_cursors_frozen_update",
+    "lock_report_versions_update",
+    "lock_report_versions_delete",
+    "lock_daily_reports_finalized_update",
+    "lock_daily_reports_delete",
+    "lock_report_versions_finalized_insert",
 )
 
 
@@ -914,6 +919,231 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection, now_iso: str) -> None:
     connection.execute("PRAGMA user_version = 3")
 
 
+def _create_v4_triggers(connection: sqlite3.Connection) -> None:
+    """Enforce immutable report_versions and finalized daily_reports rows."""
+    for name in (
+        "lock_report_versions_update",
+        "lock_report_versions_delete",
+        "lock_daily_reports_finalized_update",
+        "lock_daily_reports_delete",
+        "lock_report_versions_finalized_insert",
+    ):
+        connection.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+    connection.execute("""
+        CREATE TRIGGER lock_report_versions_update
+        BEFORE UPDATE ON report_versions
+        BEGIN
+            SELECT RAISE(ABORT, 'report_versions rows are immutable once written.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_report_versions_delete
+        BEFORE DELETE ON report_versions
+        BEGIN
+            SELECT RAISE(ABORT, 'report_versions rows cannot be deleted.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_daily_reports_delete
+        BEFORE DELETE ON daily_reports
+        BEGIN
+            SELECT RAISE(ABORT, 'daily_reports rows cannot be deleted.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_daily_reports_finalized_update
+        BEFORE UPDATE ON daily_reports
+        WHEN OLD.state = 'finalized' OR OLD.finalized_at_utc IS NOT NULL
+        BEGIN
+            SELECT RAISE(ABORT, 'Finalized daily_reports rows are immutable and cannot be altered.');
+        END
+    """)
+
+    connection.execute("""
+        CREATE TRIGGER lock_report_versions_finalized_insert
+        BEFORE INSERT ON report_versions
+        WHEN EXISTS (
+            SELECT 1 FROM daily_reports
+            WHERE schedule_id = NEW.schedule_id
+            AND (state = 'finalized' OR finalized_at_utc IS NOT NULL)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'Daily report is finalized; no new report_versions may be appended.');
+        END
+    """)
+
+
+def _validate_v3_before_v4(connection: sqlite3.Connection) -> None:
+    for required in (
+        "tasks",
+        "schedules",
+        "automation_days",
+        "automation_tasks",
+        "automation_events",
+        "mail_outbox",
+        "worker_lease",
+        "worker_health",
+        "inbound_messages",
+        "feedback_events",
+        "task_feedback_cursors",
+        "automation_preferences",
+    ):
+        if not _table_exists(connection, required):
+            raise ValueError(
+                f"Migration aborted: missing expected v3 table {required!r}. Restore from backup."
+            )
+    _validate_legacy_data(connection)
+
+
+def _migrate_v3_to_v4(connection: sqlite3.Connection, now_iso: str) -> None:
+    _validate_v3_before_v4(connection)
+
+    if "report_version" not in _table_columns(connection, "mail_outbox"):
+        connection.execute("""
+            CREATE TABLE mail_outbox_v4 (
+                id TEXT PRIMARY KEY,
+                message_key TEXT NOT NULL UNIQUE,
+                schedule_id TEXT NOT NULL REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+                local_date TEXT NOT NULL,
+                event_id TEXT REFERENCES automation_events(id) ON DELETE RESTRICT,
+                mail_kind TEXT NOT NULL CHECK(mail_kind IN ('REMINDER', 'FINAL_FEEDBACK_REQUEST', 'DAILY_REPORT')),
+                transport_mode TEXT NOT NULL CHECK(transport_mode IN ('fake', 'gmail')),
+                sender_account TEXT NOT NULL CHECK(length(trim(sender_account)) > 0),
+                recipient_email TEXT NOT NULL CHECK(length(trim(recipient_email)) > 0),
+                subject TEXT NOT NULL CHECK(length(trim(subject)) > 0),
+                body_text TEXT NOT NULL CHECK(length(trim(body_text)) > 0),
+                rfc_message_id TEXT NOT NULL UNIQUE,
+                correlation_marker TEXT NOT NULL,
+                task_id TEXT,
+                report_version INTEGER CHECK(report_version IS NULL OR report_version >= 1),
+                not_after_utc TEXT,
+                created_at_utc TEXT NOT NULL,
+                due_at_utc TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued'
+                    CHECK(state IN ('queued', 'sending', 'sent', 'retry', 'unknown', 'dead', 'skipped')),
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                next_attempt_utc TEXT,
+                lease_owner TEXT,
+                lease_token TEXT,
+                lease_expires_utc TEXT,
+                provider_message_id TEXT,
+                provider_thread_id TEXT,
+                sent_at_utc TEXT,
+                last_error_code TEXT,
+                last_error_detail TEXT,
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            INSERT INTO mail_outbox_v4 (
+                id, message_key, schedule_id, local_date, event_id, mail_kind,
+                transport_mode, sender_account, recipient_email, subject, body_text,
+                rfc_message_id, correlation_marker, task_id, report_version, not_after_utc,
+                created_at_utc, due_at_utc, state, attempts, next_attempt_utc,
+                lease_owner, lease_token, lease_expires_utc, provider_message_id,
+                provider_thread_id, sent_at_utc, last_error_code, last_error_detail,
+                updated_at_utc
+            )
+            SELECT
+                id, message_key, schedule_id, local_date, event_id, mail_kind,
+                transport_mode, sender_account, recipient_email, subject, body_text,
+                rfc_message_id, correlation_marker, task_id, NULL, not_after_utc,
+                created_at_utc, due_at_utc, state, attempts, next_attempt_utc,
+                lease_owner, lease_token, lease_expires_utc, provider_message_id,
+                provider_thread_id, sent_at_utc, last_error_code, last_error_detail,
+                updated_at_utc
+            FROM mail_outbox
+        """)
+        connection.execute("DROP TABLE mail_outbox")
+        connection.execute("ALTER TABLE mail_outbox_v4 RENAME TO mail_outbox")
+
+    connection.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_provider_msg_id
+        ON mail_outbox(provider_message_id)
+        WHERE provider_message_id IS NOT NULL
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_due
+        ON mail_outbox(state, due_at_utc, next_attempt_utc, created_at_utc)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_sched
+        ON mail_outbox(schedule_id, state)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_lease
+        ON mail_outbox(state, lease_expires_utc)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mail_outbox_report_ver
+        ON mail_outbox(schedule_id, mail_kind, report_version)
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS daily_reports (
+            schedule_id TEXT PRIMARY KEY REFERENCES automation_days(schedule_id) ON DELETE RESTRICT,
+            local_date TEXT NOT NULL UNIQUE,
+            state TEXT NOT NULL DEFAULT 'generated'
+                CHECK(state IN ('not_generated', 'generated', 'finalized')),
+            current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version >= 1),
+            latest_meaningful_digest TEXT NOT NULL CHECK(length(trim(latest_meaningful_digest)) >= 16),
+            cutoff_utc TEXT NOT NULL,
+            finalized_at_utc TEXT,
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS report_versions (
+            id TEXT PRIMARY KEY,
+            schedule_id TEXT NOT NULL REFERENCES daily_reports(schedule_id) ON DELETE RESTRICT,
+            local_date TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK(version >= 1),
+            is_final_version INTEGER NOT NULL DEFAULT 0 CHECK(is_final_version IN (0, 1)),
+            generation_reason TEXT NOT NULL CHECK(
+                generation_reason IN (
+                    'last_task_end_ready',
+                    'last_task_feedback_arrived',
+                    'feedback_revision',
+                    'cutoff_finalization',
+                    'recovery_finalization'
+                )
+            ),
+            meaningful_digest TEXT NOT NULL CHECK(length(trim(meaningful_digest)) >= 16),
+            metrics_json TEXT NOT NULL,
+            narrative_summary TEXT NOT NULL CHECK(length(trim(narrative_summary)) > 0),
+            suggestions_json TEXT NOT NULL DEFAULT '[]',
+            narrative_source TEXT NOT NULL
+                CHECK(narrative_source IN ('deterministic', 'llm_verified', 'llm_fallback_deterministic')),
+            trigger_inbound_id TEXT,
+            feedback_event_ids_json TEXT NOT NULL DEFAULT '[]',
+            created_at_utc TEXT NOT NULL,
+            UNIQUE(schedule_id, version),
+            UNIQUE(schedule_id, meaningful_digest)
+        )
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_report_versions_sched
+        ON report_versions(schedule_id, version)
+    """)
+
+    _create_v4_triggers(connection)
+
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO schema_migrations (version, applied_at, notes)
+        VALUES (?, ?, ?)
+        """,
+        (4, now_iso, "Phase 6 schema v4: daily reports, immutable report versions, ordered report outbox"),
+    )
+    connection.execute("PRAGMA user_version = 4")
+
+
 def run_migrations(
     connection: sqlite3.Connection,
     *,
@@ -952,6 +1182,9 @@ def run_migrations(
             if current_version == 2:
                 _migrate_v2_to_v3(connection, now_iso)
                 current_version = 3
+            if current_version == 3:
+                _migrate_v3_to_v4(connection, now_iso)
+                current_version = 4
             connection.commit()
         except Exception:
             if connection.in_transaction:

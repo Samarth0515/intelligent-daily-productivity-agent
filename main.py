@@ -183,19 +183,78 @@ def _print_automation_status(services: AppServices) -> None:
         print(f"WARNING: {msg}")
 
 
+def _print_daily_statistics(services: AppServices) -> None:
+    m = services.report_service.get_live_statistics()
+    print(f"\nDaily Productivity Statistics ({m.local_date.isoformat()}, {m.timezone}):")
+    print(
+        f"  Window: {m.window_start_local} - {m.window_end_local} "
+        f"({m.window_minutes} min total, {m.free_minutes} min free)"
+    )
+    print(
+        f"  Tasks: {m.planned_count} planned | {m.completed_count} completed | "
+        f"{m.partially_completed_count} partially completed | {m.incomplete_count} incomplete | "
+        f"{m.unconfirmed_count} unconfirmed (pending={m.pending_count}, "
+        f"in_window={m.in_window_count}, awaiting_feedback={m.awaiting_feedback_count})"
+    )
+    print(
+        f"  Completion Rate: {m.completion_rate_pct} | "
+        f"Confirmed Feedback Coverage: {m.confirmed_feedback_coverage_pct}"
+    )
+    print(
+        f"  Planned Minutes Completed: {m.completed_planned_minutes} min / {m.planned_minutes} planned min "
+        "(planned block duration only; not actual tracked focus time)"
+    )
+
+
+def _print_daily_report(services: AppServices, arg: str = "") -> None:
+    requested_version: int | None = None
+    cleaned = arg.strip()
+    if cleaned:
+        if not cleaned.isdigit() or int(cleaned) <= 0:
+            print("Usage: report [version_number]")
+            return
+        requested_version = int(cleaned)
+
+    overview = services.report_service.get_report_overview(version=requested_version)
+    state = overview["state"]
+    if state.value == "not_generated":
+        print(
+            f"\nDaily Report ({overview['date'].isoformat()}): not_generated yet "
+            "(generated after last task end + confirmed feedback or 15m grace, finalized at 23:59 cutoff)."
+        )
+        _print_daily_statistics(services)
+        return
+
+    sel = overview["selected_version"]
+    if sel is None:
+        versions = [str(v.version) for v in overview["versions"]]
+        print(
+            f"\nReport version {requested_version} not found. "
+            f"Available versions: {', '.join(versions)}"
+        )
+        return
+
+    print(
+        f"\nDaily Report Status: {state.value.upper()} | "
+        f"Showing v{sel.version} of {[v.version for v in overview['versions']]}"
+    )
+    print(overview["markdown"])
+
+
 def main() -> None:
     services = create_app_services()
     agent = ProductivityAgent(
         task_service=services.task_service,
         schedule_service=services.schedule_service,
+        report_service=services.report_service,
         clock=services.clock,
     )
 
     print("=" * 64)
-    print("Intelligent Daily Productivity Agent (Phase 5 CLI)")
+    print("Intelligent Daily Productivity Agent (Phase 6 CLI)")
     print(
         "Commands: 'tasks', 'schedule', 'confirm [id]', 'activate', "
-        "'automation', 'feedback', 'new', 'retry', 'exit'"
+        "'automation', 'feedback', 'stats', 'report [v]', 'new', 'retry', 'exit'"
     )
     print("=" * 64)
 
@@ -241,6 +300,13 @@ def main() -> None:
             continue
         if lowered in {"automation", "feedback"}:
             _print_automation_status(services)
+            continue
+        if lowered == "stats":
+            _print_daily_statistics(services)
+            continue
+        if lowered == "report" or lowered.startswith("report "):
+            arg = user_input[len("report") :].strip()
+            _print_daily_report(services, arg)
             continue
 
         if lowered == "retry":

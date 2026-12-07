@@ -23,7 +23,7 @@ from core.errors import (
 from core.logging_utils import get_logger, log_event
 from database.connection import write_connection
 from integrations.gmail_client import MailTransport
-from models.automation import MailOutboxItem, MailSendRequest, OutboxState
+from models.automation import MailKind, MailOutboxItem, MailSendRequest, OutboxState
 from repositories.automation_repository import AutomationRepository
 from repositories.mail_repository import MailRepository
 from repositories.receipt_repository import ReceiptRepository, canonical_request_hash
@@ -210,7 +210,21 @@ class OutboxService:
                 }:
                     continue
 
-                if fresh.not_after_utc is not None and now_utc >= fresh.not_after_utc:
+                if (
+                    fresh.mail_kind == MailKind.DAILY_REPORT
+                    and fresh.report_version is not None
+                    and fresh.report_version > 1
+                    and self.mail_repository.has_blocking_earlier_report_version(
+                        fresh.schedule_id, fresh.report_version, conn
+                    )
+                ):
+                    continue
+
+                if (
+                    fresh.mail_kind != MailKind.DAILY_REPORT
+                    and fresh.not_after_utc is not None
+                    and now_utc >= fresh.not_after_utc
+                ):
                     reason_code = (
                         "STALE_REMINDER_AFTER_START"
                         if fresh.mail_kind.value == "REMINDER"

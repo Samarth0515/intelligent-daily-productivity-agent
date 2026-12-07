@@ -30,7 +30,15 @@ def get_current_operation_id() -> str | None:
     return _CURRENT_OPERATION_ID.get()
 
 
-READ_ONLY_TOOLS = frozenset({"get_task", "get_schedule", "get_current_datetime"})
+READ_ONLY_TOOLS = frozenset(
+    {
+        "get_task",
+        "get_schedule",
+        "get_current_datetime",
+        "get_daily_statistics",
+        "get_daily_report",
+    }
+)
 MUTATION_TOOLS = frozenset(
     {
         "add_task",

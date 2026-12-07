@@ -17,7 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_TIMEZONE = "Asia/Kolkata"
-CURRENT_AUTOMATION_FEATURE_LEVEL = 5
+CURRENT_AUTOMATION_FEATURE_LEVEL = 6
 
 _EMAIL_RE = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
 
@@ -134,6 +134,7 @@ class AutomationSettings:
     gmail_account: str = ""
     recipient_email: str = ""
     email_llm_enabled: bool = False
+    report_llm_enabled: bool = False
     tick_interval_seconds: int = 5
     poll_interval_seconds: int = 30
     network_timeout_seconds: float = 15.0
@@ -219,6 +220,7 @@ class AutomationSettings:
             gmail_account=gmail_account,
             recipient_email=recipient_email,
             email_llm_enabled=_parse_bool_env("EMAIL_LLM_ENABLED", default=False),
+            report_llm_enabled=_parse_bool_env("REPORT_LLM_ENABLED", default=False),
             tick_interval_seconds=tick_interval,
             poll_interval_seconds=poll_interval,
             network_timeout_seconds=network_timeout,

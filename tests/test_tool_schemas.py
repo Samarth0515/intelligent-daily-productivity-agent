@@ -38,6 +38,8 @@ def test_registered_tools_produce_provider_compatible_schemas(app_services, fixe
         "get_schedule",
         "get_current_datetime",
         "update_planning_state",
+        "get_daily_statistics",
+        "get_daily_report",
     } == tool_names
 
     for tool_obj in agent.tools:

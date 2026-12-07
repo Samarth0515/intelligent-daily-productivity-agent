@@ -52,6 +52,7 @@ class AutomationEventState(str, Enum):
 class MailKind(str, Enum):
     REMINDER = "REMINDER"
     FINAL_FEEDBACK_REQUEST = "FINAL_FEEDBACK_REQUEST"
+    DAILY_REPORT = "DAILY_REPORT"
 
 
 class OutboxState(str, Enum):
@@ -182,6 +183,7 @@ class MailOutboxItem(BaseModel):
     rfc_message_id: str = Field(min_length=3)
     correlation_marker: str = Field(min_length=1)
     task_id: str | None = None
+    report_version: int | None = Field(default=None, ge=1)
     not_after_utc: datetime | None = None
     created_at_utc: datetime
     due_at_utc: datetime
