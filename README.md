@@ -1,132 +1,352 @@
 # Intelligent Daily Productivity Agent
 
-A single-user, local-first daily task planner, deterministic schedule builder, autonomous reminder engine, correlated email feedback processor, and grounded daily productivity reporter powered by Python, LangChain, ChatGroq, Pydantic v2, SQLite (WAL), APScheduler 3.x, Gmail API, and Streamlit (plus CLI).
+An agentic AI application that turns everyday tasks into a structured daily plan, sends timely email reminders, interprets completion feedback, and generates versioned productivity reports.
 
-## Key Capabilities
+Built with Python, LangChain, Groq, and SQLite, the application combines LLM-driven language understanding with deterministic scheduling, human-in-the-loop approval, and durable background automation. The model interprets user intent; validated application services control scheduling, persistence, and external side effects.
 
-### Phase 3 (Planning & Deterministic Scheduling)
-- **Task & Exact Preference Persistence:** Collects tasks with strict minute durations (`1–1440`) and optional exact preferred start times (`tasks.preferred_start_time`), keeping task names clean and separate from times.
-- **Session Working Memory:** Tracks incomplete tasks, ambiguous/vague time expressions (`at night`, bare `6`), and partial available windows across multi-turn conversations, committing ready items atomically without re-adding committed tasks.
-- **Deterministic Same-Day Scheduling:** Pure Python `SchedulingEngine` reserves fixed preferences first, checks overlaps/bounds with actionable conflict messages, uses first-fit plus bounded memoized gap packing, and verifies final schedule invariants.
-- **Trusted Approval & Structural Locking:** Draft schedules are confirmed only via the Streamlit **Confirm Schedule** button or CLI `confirm` command with expected reviewed ID and date checks.
+## Features
 
-### Phase 4 (Autonomous Reminder Automation)
-- **Durable Enrollment & Snapshots (Schema v2+):** Explicit opt-in enrollment (`AUTOMATION_ENABLED=true`) atomically snapshots the confirmed day (`automation_days`, `automation_tasks`) with frozen timezone, UTC task windows, immutable `feature_level` (`4`–`6`), `23:59:00` local cutoff, and idempotent `automation_events`. Historical or draft days are never auto-enrolled, and earlier level-4/level-5 enrollments retain their original feature level without retroactive behavior changes.
-- **Standalone APScheduler Worker:** `python -m worker` runs `BlockingScheduler` (`coalesce=True`, `max_instances=1`) independently from Streamlit/CLI with a renewable SQLite singleton lease and monotonic fencing token.
-- **10-Minute Reminders, Lifecycle & Conservative Gmail Outbox:** Sends one plain-text reminder 10 minutes before each task, updates scheduled window statuses, enforces pre-send staleness checks, and reconciles `unknown` sends via `rfc822msgid:` Sent search without blind resending.
+| Capability | Description |
+| --- | --- |
+| Conversational planning | Add, retrieve, update, and delete tasks in natural language. Collect missing durations, resolve ambiguous times, and retain explicit preferences across conversational turns. |
+| Deterministic scheduling | Generate non-overlapping, same-day schedules using available time windows, task durations, and preferred start times. Detect conflicts and preserve valid preferences. |
+| Human-in-the-loop approval | Review a draft before confirming it through the UI or CLI. Confirmed schedules are structurally locked; the LLM cannot bypass approval. |
+| Memory and persistence | Maintain session working memory separately from durable tasks, preferences, planning windows, schedules, feedback, delivery records, and reports in SQLite. |
+| Autonomous reminders | Send an email 10 minutes before each scheduled task, with relevant progress and feedback requests. Request final feedback after the last task ends. |
+| Asynchronous feedback | Process replies in known email threads, support feedback on multiple tasks and corrections, and record an immutable audit history without sending acknowledgment emails. |
+| Productivity reporting | Calculate completion rates, feedback coverage, planned time, and task outcomes; generate reports, email meaningful revisions, and finalize the day at the configured local cutoff. |
+| Reliability and safety | Use validated tool contracts, bounded retries, transactional operation receipts, worker leases, durable events, an email outbox, and reconciliation of uncertain sends. |
 
-### Phase 5 (Intelligent Asynchronous Feedback Processing)
-- **Known-Thread Polling & Defensive Correlation (Schema v3):** Polls only known sent notification threads (`provider_thread_id`) for unfrozen `feature_level >= 5` days. Excludes app-authored outbound mail via provider ID, RFC `Message-ID`, and `X-Productivity-Mail-Kind` while allowing human self-mail replies (`sender == recipient`). Rejects wrong senders, mismatched `Reply-To`, auto-replies, forwards, malformed MIME, oversize payloads, and ambiguous quote boundaries before calling any model.
-- **Restricted Feedback Extraction & Privacy:** Supports deterministic strict syntax (`TaskName: completed (note)`) with zero LLM calls, and optional tool-free `ChatGroq` extraction when explicitly consented (`EMAIL_LLM_ENABLED=true` or UI consent toggle). Validates candidate refs, verbatim reply evidence quotes, future/uncertain phrasing, contradictions, and injection strings; stores only content hashes by default (`AUTOMATION_STORE_REPLY_EXCERPT=false`).
-- **Atomic Updates, Audit Trail & `23:59:00` Cutoff:** Updates `tasks.status`/`tasks.feedback`, `task_feedback_cursors`, `feedback_events` (immutable audit), and `inbound_messages` in one `BEGIN IMMEDIATE` transaction.
+## How it works
 
-### Phase 6 (Productivity Reporting & Final System Integration)
-- **Deterministic Productivity Metrics & Canonical Digest (Schema v4):** Computes planned vs completed / partially completed / incomplete / unconfirmed task counts (`pending`, `in_progress`, `awaiting_feedback`), confirmed feedback coverage, divide-by-zero-safe completion percentages (`0.0%` when `planned_count == 0`), and `completed_planned_minutes` explicitly scoped to planned block durations (never falsely claiming tracked focus time).
-- **Grounded Narrative & Immutable Report Versions:** Generates immutable `report_versions` rows guarded by SQLite triggers after `last_task_end` (+ confirmed feedback or 15-minute grace), atomically issues a new version on substantive pre-cutoff feedback revisions, finalizes unchanged digests at `23:59:00` local cutoff without duplicate versions/emails, and recovers any frozen level-6 days missing a finalized report. Optional tool-free `ChatGroq` narration (`REPORT_LLM_ENABLED=false` default or UI consent toggle) verifies every numeric token against canonical metrics and falls back deterministically on ungrounded output or timeout.
-- **Ordered Per-Day Report Email Delivery, UI, CLI & Read-Only Tools:** Queues `DAILY_REPORT` outbox items sorted by `report_version` and pauses later versions while an earlier version for the same schedule is `queued`, `sending`, `retry`, or `unknown`. Exposes read-only agent tools (`get_daily_statistics`, `get_daily_report`), CLI commands (`stats`, `report [version]`), and the Streamlit **Daily Report** tab with version selector and `.md` download.
+1. **Plan:** describe tasks, estimated durations, preferred start times, and your available time window. The agent asks for missing information rather than inventing it.
+2. **Review:** the scheduling engine reserves preferred slots, allocates flexible tasks, and validates the resulting schedule. Modify the draft if necessary.
+3. **Approve:** explicitly confirm the reviewed schedule and enroll it in reminder automation.
+4. **Execute:** a separate background worker processes durable events, sends reminders, tracks scheduled task windows, and requests feedback.
+5. **Reflect:** reply to an agent email with task outcomes. The system records validated feedback and generates the first report after the final task ends when eligible feedback is available, or after a 15-minute grace period.
+6. **Finalize:** meaningful feedback changes before 23:59 local time create new report versions. At 23:59, feedback and the report are frozen. Pending report emails can still be delivered after finalization.
 
-## Setup
+No feedback is treated as **unconfirmed**, not as incomplete. A task being within its scheduled time window does not prove that the user is working on it.
 
-1. Create/activate a Python 3.10+ virtual environment and install dependencies:
-   ```powershell
-   python -m pip install -r requirements.txt -r requirements-dev.txt
-   ```
-2. Copy `.env.example` to `.env` and configure your keys:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-   Core environment variables:
-   - `GROQ_API_KEY`: required when invoking the live Groq planning model
-   - `GROQ_MODEL`: defaults to `openai/gpt-oss-120b`
-   - `APP_TIMEZONE`: IANA timezone, defaults to `Asia/Kolkata`
-   - `DATABASE_PATH`: optional SQLite path override (defaults to `data/productivity.db`)
-   Automation variables:
-   - `AUTOMATION_ENABLED`: `false` (default) or `true`
-   - `MAIL_TRANSPORT`: `fake` (default) or `gmail`
-   - `GMAIL_CREDENTIALS_PATH`: path to Google Cloud Desktop OAuth client JSON (`credentials.json`)
-   - `GMAIL_TOKEN_PATH`: path where OAuth token JSON is stored locally (`token.json`)
-   - `GMAIL_ACCOUNT`: sender Gmail address (must match authorized OAuth profile)
-   - `PRODUCTIVITY_USER_EMAIL`: fixed destination email address
-   - `WORKER_TICK_INTERVAL_SECONDS`: worker tick interval (default `5`)
-   - `MAIL_TIMEOUT_SECONDS`: bounded network timeout (default `15`)
-   - `MAIL_MAX_ATTEMPTS`: bounded retry cap for definite transient failures (default `5`)
+### Engineering design
 
-## Running Locally (Two Terminals)
+- **Single-agent orchestration:** a custom bounded tool-calling loop with 12 registered planning and read-only reporting tools, structured tool results, response grounding, and error recovery.
+- **Hybrid intelligence:** deterministic Python services own schedule allocation, state transitions, metric calculations, and deadline enforcement. The LLM never directly executes SQL, sends arbitrary email, or approves a schedule.
+- **Isolated execution contexts:** interactive planning, restricted tool-free feedback interpretation, and optional tool-free report narration have separate responsibilities. Strict-format feedback and deterministic report prose work without the optional email/report LLM calls.
+- **Durable automation:** SQLite is the source of truth for events, worker health, email delivery state, feedback ordering, and immutable report versions. APScheduler drives the independent worker rather than running inside Streamlit.
+- **Transactional consistency:** WAL mode, explicit write transactions, versioned migrations, unique identifiers, and database triggers protect committed state. Network calls are separated from write locks.
+- **Safe retries:** operation receipts prevent repeated committed mutations; uncertain Gmail sends are reconciled rather than blindly retried. External email delivery is not guaranteed to be exactly once.
 
-### Fake Mode Demo (No Gmail Credentials or Real Emails)
-Terminal 1 — Streamlit UI on a disposable database:
+## Tech stack
+
+| Layer | Technology |
+| --- | --- |
+| Language | Python 3.10+ |
+| LLM and agent framework | Groq (`openai/gpt-oss-120b` by default), LangChain, ChatGroq |
+| Validation | Pydantic v2 |
+| Database | SQLite, WAL, transactional migrations |
+| Automation | APScheduler 3.x |
+| Email integration | Gmail API, Google Auth, OAuth 2.0 |
+| Interface | Streamlit, CLI |
+| Configuration and time | python-dotenv, zoneinfo, tzdata |
+| Testing | Pytest, deterministic fake mail transport, scripted models, injectable clocks |
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.10 or later and Git.
+- A [Groq API key](https://console.groq.com/keys) for live conversational planning.
+- A Google Cloud project with Gmail API access and desktop OAuth credentials **only if using real email automation**.
+
+### 1. Clone and install
+
+```bash
+git clone https://github.com/Samarth0515/intelligent-daily-productivity-agent.git
+cd intelligent-daily-productivity-agent
+python -m venv .venv
+```
+
+Activate the environment:
+
+**Windows PowerShell**
+
 ```powershell
-$env:DATABASE_PATH="data/phase4_demo.db"
-$env:AUTOMATION_ENABLED="true"
-$env:MAIL_TRANSPORT="fake"
+.\.venv\Scripts\Activate.ps1
+```
+
+**macOS / Linux**
+
+```bash
+source .venv/bin/activate
+```
+
+Install the dependencies:
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+### 2. Configure environment variables
+
+Copy [`.env.example`](.env.example) to `.env` (`Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in Bash). Add your Groq API key and review the settings.
+
+```dotenv
+GROQ_API_KEY=your_groq_api_key_here
+GROQ_MODEL=openai/gpt-oss-120b
+APP_TIMEZONE=Asia/Kolkata
+DATABASE_PATH=data/productivity.db
+
+AUTOMATION_ENABLED=false
+MAIL_TRANSPORT=fake
+EMAIL_LLM_ENABLED=false
+REPORT_LLM_ENABLED=false
+```
+
+Never commit `.env`, OAuth credentials, tokens, personal databases, or mailbox dumps.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GROQ_API_KEY` | Unset | Required when invoking the live model |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Configurable planning and language model |
+| `APP_TIMEZONE` | `Asia/Kolkata` | IANA timezone for daily planning and cutoff |
+| `DATABASE_PATH` | `data/productivity.db` | Local SQLite database |
+| `AUTOMATION_ENABLED` | `false` | Enable enrollment and background automation |
+| `MAIL_TRANSPORT` | `fake` | Simulated or real (`gmail`) email transport |
+| `GMAIL_ACCOUNT` | Unset | Authorized Gmail sender |
+| `PRODUCTIVITY_USER_EMAIL` | Unset | Recipient and expected feedback sender |
+| `GMAIL_CREDENTIALS_PATH` | `credentials.json` | Desktop OAuth client configuration |
+| `GMAIL_TOKEN_PATH` | `token.json` | Local OAuth token storage |
+| `EMAIL_LLM_ENABLED` | `false` | Opt in to Groq-based natural-language email interpretation |
+| `REPORT_LLM_ENABLED` | `false` | Opt in to Groq-based report narration |
+| `WORKER_TICK_INTERVAL_SECONDS` | `5` | Worker processing interval |
+| `WORKER_POLL_INTERVAL_SECONDS` | `30` | Feedback polling interval |
+| `AUTOMATION_STORE_REPLY_EXCERPT` | `false` | Opt in to storing bounded reply excerpts |
+
+See [`.env.example`](.env.example) for timeout, retry, lease, logging, and inbound-message limits.
+
+### 3. Run the application
+
+For interactive planning without email automation:
+
+```bash
 python -m streamlit run app.py
 ```
-Terminal 2 — Standalone Reminder Worker against the same database:
-```powershell
-$env:DATABASE_PATH="data/phase4_demo.db"
-$env:AUTOMATION_ENABLED="true"
-$env:MAIL_TRANSPORT="fake"
-python -m worker
-# Or run a single bounded tick / inspect status:
-python -m worker --once
-python -m worker --status
-```
 
-### CLI Mode
-```powershell
+Open [http://localhost:8501](http://localhost:8501).
+
+Alternatively, use the command-line interface:
+
+```bash
 python main.py
 ```
-CLI commands: `tasks`, `schedule`, `confirm [id] [--enroll|--no-enroll]`, `activate`, `automation`, `feedback`, `stats`, `report [version]`, `new`, `retry`, `exit`.
 
-### One-Time Gmail Desktop OAuth Setup (Optional, Real Mail)
-1. In Google Cloud Console, enable the **Gmail API** and create an **OAuth 2.0 Client ID** of type **Desktop app**. Download the JSON to `credentials.json` (gitignored).
-2. Configure `.env` with `GMAIL_ACCOUNT`, `PRODUCTIVITY_USER_EMAIL`, `GMAIL_CREDENTIALS_PATH`, `GMAIL_TOKEN_PATH`.
-3. Run the explicit local loopback OAuth setup command (never runs inside Streamlit or worker ticks):
-   ```powershell
+The database is initialized automatically and existing supported schemas are migrated on startup.
+
+### 4. Enable reminder automation safely
+
+To try automation without sending real email, configure the following in `.env` **before starting both processes**:
+
+```dotenv
+DATABASE_PATH=data/demo.db
+AUTOMATION_ENABLED=true
+MAIL_TRANSPORT=fake
+EMAIL_LLM_ENABLED=false
+REPORT_LLM_ENABLED=false
+```
+
+Start the application and worker from two terminals, using the same repository, environment, database, timezone, and transport settings.
+
+**Terminal 1 — application**
+
+```bash
+python -m streamlit run app.py
+```
+
+**Terminal 2 — background worker**
+
+```bash
+python -m worker
+```
+
+Plan tasks with future start times, generate a schedule, and select enrollment when confirming it. Inspect simulated delivery in **Automation & Delivery**. Fake transport does not send real mail; its simulated mailbox is in memory. Live conversational planning still requires a Groq API key.
+
+Worker commands:
+
+```bash
+python -m worker --status  # Inspect health, lease, enrollment and outbox
+python -m worker --once    # Run one processing tick and exit
+```
+
+Run `--once` instead of, not alongside, the continuous worker. Stop the worker with `Ctrl+C`.
+
+### 5. Configure real Gmail integration (optional)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create or select a project, and enable the Gmail API.
+2. Configure the OAuth consent screen and add your account as a test user if the application is in testing mode.
+3. Create an OAuth client of type **Desktop app**, download its JSON, and save it as `credentials.json` in the project root (or set `GMAIL_CREDENTIALS_PATH`).
+4. Stop the application and worker. Configure a separate database for real automation so previously simulated enrollments are not reused:
+
+   ```dotenv
+   DATABASE_PATH=data/productivity.db
+   AUTOMATION_ENABLED=true
+   MAIL_TRANSPORT=gmail
+   GMAIL_ACCOUNT=your_email@gmail.com
+   PRODUCTIVITY_USER_EMAIL=your_email@gmail.com
+   GMAIL_CREDENTIALS_PATH=credentials.json
+   GMAIL_TOKEN_PATH=token.json
+   EMAIL_LLM_ENABLED=false
+   REPORT_LLM_ENABLED=false
+   ```
+
+5. Authorize and verify the account:
+
+   ```bash
    python -m integrations.gmail_auth setup
    python -m integrations.gmail_auth check
    ```
-4. **Operational notes:** Requested scopes are strictly minimal (`gmail.send` and `gmail.readonly`). Google Cloud apps in **Testing** mode issue refresh tokens that may expire after 7 days and require re-running `python -m integrations.gmail_auth setup`. On Windows, restrict NTFS file permissions on `.env`, `credentials.json`, and `token.json` to your user account.
 
-## Database Backup & Migration Procedure
+   Complete browser consent. The app requests `gmail.send` and `gmail.readonly`; it verifies the granted scopes and authorized account. Protect the generated token file. Testing-mode OAuth refresh tokens may expire and require reauthorization.
 
-Before running the v4 migration on an existing `data/productivity.db` file, create a consistent SQLite backup using Python's SQLite Backup API (safe with WAL mode; do **not** copy live WAL files with `cp`):
+6. Restart the application and worker, review a new schedule, and explicitly enroll it in automation. Real reminders and report emails will be sent to the configured recipient when due. An already-confirmed eligible schedule for today can be activated using the trusted activation control.
 
-```powershell
-python -c "from database.connection import backup_database; backup_database('data/productivity.db', 'backups/productivity_pre_v4.db')"
+For natural-language email feedback or AI-written report summaries, explicitly enable the respective consent setting in the UI or `.env`. These optional features send selected reply text or sanitized structured report data to Groq.
+
+## Usage
+
+### Conversational planning
+
+Example requests:
+
+```text
+Add DSA practice for 2 hours, meditation for 15 minutes,
+and an online class at 2 PM for 90 minutes.
+
+Add gym at 6 PM for 1 hour.
+
+Plan my day from 9 AM to 8 PM.
+
+Move the gym to 6:30 PM.
+
+Show my daily schedule.
 ```
 
-`initialize_database()` runs forward sequential migrations (`v0 -> v1 -> v2 -> v3 -> v4`) inside a `BEGIN IMMEDIATE` transaction, adding `daily_reports`, `report_versions`, `mail_outbox.report_version`, and immutable report/finalization triggers while preserving all historical tasks, schedules, and earlier level-4/level-5 enrollments untouched. To roll back, stop Streamlit/CLI/worker, remove stale `-wal`/`-shm` sidecars if present, and restore via `backup_database('backups/productivity_pre_v4.db', 'data/productivity.db')`.
+Review the draft, then select **Confirm Schedule**. Enable enrollment if you want reminders. In the CLI, review with `schedule` and confirm with `confirm [id]`. Use `activate` to enroll an eligible already-confirmed schedule for today.
 
-## Testing & Evaluations
+### Email feedback
 
-- **Compile check:**
-  ```powershell
-  python -m compileall -q agent.py app.py main.py config.py prompts.py core database models repositories services tools utils integrations evals worker.py
-  ```
-- **Offline test suite (temporary DBs, fake mail, no network):**
-  ```powershell
-  python -m pytest --collect-only -q
-  python -m pytest -q -m "not live"
-  ```
-- **Phase 3–6 behavioral contract evaluations:**
-  ```powershell
-  python -m evals.run_phase3
-  python -m evals.run_phase4
-  python -m evals.run_phase5
-  python -m evals.run_phase6
-  ```
-- **Opt-in live Groq evaluation (temporary DBs only, never connects to real mailbox):**
-  ```powershell
-  $env:LIVE_EVALS="1"
-  python -m evals.run_phase3 --live
-  python -m evals.run_phase5 --live
-  python -m evals.run_phase6 --live
-  ```
+Reply directly to a reminder or final feedback request using the actual task names. The deterministic parser supports strict feedback lines such as:
 
-## Operational Constraints
+```text
+DSA practice: completed
+Online class: partially_completed (Finished the first half)
+Gym: incomplete
+```
 
-- **Local-only runtime:** The local machine and `python -m worker` must be running and connected for timely reminders, feedback polling, and scheduled/cutoff report emails; missed cutoff finalizations recover automatically on the next worker tick.
-- **Conservative cutoff policy:** `23:59:00` local time is an exclusive feedback admission cutoff requiring both provider receipt (`internalDate`) and application commit before `23:59:00`. Finalized `DAILY_REPORT` emails generated at cutoff remain eligible for post-cutoff delivery.
-- **Planned minutes disclosure:** `completed_planned_minutes` reflects scheduled planned block duration of completed tasks only, not actual tracked focus time.
-- **Opt-in remote LLM usage:** Both `EMAIL_LLM_ENABLED` and `REPORT_LLM_ENABLED` default to `false` and can be toggled in the Streamlit UI without altering deterministic metrics or strict-syntax extraction.
+Natural-language replies require email LLM consent. Only correlated, validated replies from the configured sender can update task outcomes. Duplicate or older feedback cannot overwrite newer observations, and late feedback cannot reopen a frozen day.
+
+### Daily reports
+
+Use the **Daily Report** tab to view live statistics, select stored report versions, and download Markdown reports. Alternatively, use the CLI commands `stats`, `report`, or `report 1`.
+
+Reports distinguish fully completed, partially completed, incomplete, and unconfirmed tasks. Completion rate counts fully completed tasks only; completed planned minutes are scheduled block durations, not actual measured focus time. New substantive feedback creates a revised report before cutoff, with ordered email delivery and no duplicate version for an unchanged digest.
+
+### CLI reference
+
+| Command | Action |
+| --- | --- |
+| `tasks` | List today's tasks and preferences |
+| `schedule` | Review today's schedule |
+| `confirm [id]` | Confirm a reviewed draft through trusted CLI approval |
+| `activate` | Enroll today's eligible confirmed schedule in automation |
+| `automation` | Inspect automation and delivery state |
+| `feedback` | Inspect incoming replies and feedback audit history |
+| `stats` | Show live productivity metrics |
+| `report [version]` | Read latest or selected report version |
+| `new` | Start a new conversation without deleting stored data |
+| `retry` | Retry the last eligible agent request |
+| `exit` | Exit the CLI |
+
+## Repository structure
+
+```text
+intelligent-daily-productivity-agent/
+├── agent.py               # Custom LLM orchestration
+├── prompts.py             # Runtime context-specific prompts
+├── app.py                 # Streamlit interface
+├── main.py                # CLI entry point
+├── worker.py              # Standalone automation worker
+├── config.py              # Runtime configuration
+├── core/                  # Execution, service wiring, errors, logging, worker runtime
+├── database/              # SQLite connections, transactions, migrations
+├── models/                # Pydantic domain and tool contracts
+├── repositories/          # Persistence and audit boundaries
+├── services/              # Scheduling, lifecycle, feedback, delivery, reporting
+├── integrations/          # Gmail OAuth, API client, fake mail transport
+├── tools/                 # Agent-facing task, planning, schedule and report tools
+├── utils/                 # Clock and time parsing utilities
+├── tests/                 # Automated test suite
+├── requirements.txt       # Runtime dependencies
+├── requirements-dev.txt   # Development dependencies
+└── .env.example           # Configuration template
+```
+
+## Security and privacy
+
+- Explicit schedule approval and automation enrollment; confirmed schedules cannot be structurally modified through agent tools.
+- Gmail OAuth scopes limited to sending and reading; application logic polls known correlated threads rather than scanning the full mailbox. The read-only OAuth scope itself is not limited to those threads.
+- Defensive MIME parsing, sender and thread correlation checks, bounded message size, automated-reply rejection, and prompt-injection safeguards.
+- Tool-free LLM interpretation with candidate-reference and evidence validation; deterministic report narration fallback.
+- Transactional feedback audit, source-order cursors, immutable report versions, and cutoff enforcement.
+- Local credential files, redacted logs, and optional email/report LLM processing. Local SQLite and OAuth files are not encrypted at rest; protect them with operating-system permissions.
+
+## Testing and evaluation
+
+Install development dependencies:
+
+```bash
+python -m pip install -r requirements-dev.txt
+```
+
+Run the tests available in a fresh clone:
+
+```bash
+python -m pytest -q -m "not live" --ignore=tests/test_evals_offline.py
+```
+
+The dedicated evaluation test module imports the locally maintained `evals/` package, which is not included in the published repository. If you have that package in your working copy, run the complete suite:
+
+```bash
+python -m pytest -q -m "not live"
+```
+
+The verification strategy covers domain validation, tool schemas, scheduling invariants, database migrations, concurrent operations, worker recovery, Gmail transport contracts, defensive email parsing, feedback interpretation, report finalization, and UI/CLI integration. Automated checks use temporary databases, fake mail transport, fixed clocks, and scripted models.
+
+**Recorded local verification (December 2026):** 122 offline tests passed and 78/78 offline behavioral contract scenarios passed across planning, automation, feedback, and reporting. These are development-run results, not live model accuracy or a CI result for a clean clone. Live Groq behavioral evaluations and real Gmail OAuth/send/poll verification were not executed in the recorded final verification run.
+
+## Database maintenance
+
+SQLite is used intentionally for a single-user, local-first application. The current schema is version 4, with sequential migrations from previous supported versions. Back up an existing database before upgrading:
+
+```bash
+python -c "from database.connection import backup_database; backup_database('data/productivity.db', 'backups/productivity_backup.db')"
+```
+
+Use SQLite's Backup API instead of copying an active WAL-mode database. To restore, stop all application and worker processes, preserve the current database for investigation, remove stale WAL/SHM sidecars while stopped, and restore the intended backup. Never commit backups or personal data.
+
+## Operational limitations
+
+- The application is designed for a single trusted local user. It is not a multi-tenant service and does not provide public-facing user authentication.
+- The machine and worker must remain running for timely reminders and feedback processing. Recovery reconciles durable state after a restart; missed reminders are skipped rather than sent after a task has started.
+- The exclusive 23:59 local cutoff applies to both receipt and successful processing of feedback. Replies near the deadline may be excluded if polling or processing is delayed.
+- Real Gmail and Groq usage depends on valid credentials, network availability, quotas, and provider behavior. Uncertain delivery may require operator reconciliation.
+- Historical enrollments are not automatically upgraded to new automation capabilities or retrospectively emailed.
+
+## Contributing
+
+Bug reports and suggestions are welcome through [GitHub Issues](https://github.com/Samarth0515/intelligent-daily-productivity-agent/issues). Use a focused branch, keep changes small, run relevant offline tests, and avoid including secrets or personal data in commits and issue reports.
+
+## Author
+
+[Samarth Navale](https://github.com/Samarth0515)
