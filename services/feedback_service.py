@@ -52,6 +52,7 @@ class FeedbackTickStats:
     inbound_ambiguous: int = 0
     inbound_late: int = 0
     inbound_retried: int = 0
+    reports_generated: int = 0
     auth_required: bool = False
     last_error_code: str | None = None
     last_error_detail: str | None = None
@@ -68,6 +69,7 @@ class FeedbackService:
         settings: AutomationSettings | None = None,
         clock: Clock | None = None,
         db_path: Path | str | None = None,
+        report_service: Any | None = None,
     ):
         self.db_path = db_path or automation_repository.db_path
         self.automation_repository = automation_repository
@@ -76,6 +78,7 @@ class FeedbackService:
         self.interpreter = interpreter or FeedbackInterpreter()
         self.clock = clock or SystemClock()
         self._explicit_settings = settings
+        self.report_service = report_service
 
     def get_settings(self) -> AutomationSettings:
         if self._explicit_settings is not None:
@@ -518,6 +521,50 @@ class FeedbackService:
                 stats.inbound_ambiguous += 1
                 continue
 
+            # Pre-compute optional LLM report narrative strictly OUTSIDE any write lock
+            prepared_report_narrative = None
+            precheck_now = self.clock.now_utc()
+            if (
+                self.report_service is not None
+                and day.feature_level >= 6
+                and interp.status == "resolved"
+                and interp.entries
+                and precheck_now >= day.last_task_end_utc
+                and precheck_now < day.cutoff_utc
+                and self.report_service.effective_report_llm_enabled()
+            ):
+                from services.report_metrics import compute_daily_metrics
+
+                with read_connection(self.db_path) as rconn:
+                    snaps = self.automation_repository.get_tasks_for_schedule(
+                        day.schedule_id, rconn
+                    )
+                    sched = self.report_service.schedule_repository.get_by_date(
+                        day.local_date, rconn
+                    )
+                    projected_tasks = {
+                        t.id: t
+                        for t in self.task_repository.get_by_date(day.local_date, rconn)
+                    }
+                    for entry in interp.entries:
+                        t_obj = projected_tasks.get(entry.task_id)
+                        if t_obj is not None:
+                            projected_tasks[entry.task_id] = t_obj.model_copy(
+                                update={
+                                    "status": TaskStatus(entry.outcome.value),
+                                    "feedback": _normalize_note(entry.factual_note) or None,
+                                }
+                            )
+                    projected_metrics = compute_daily_metrics(
+                        day=day,
+                        schedule=sched,
+                        task_snapshots=snaps,
+                        tasks_by_id=projected_tasks,
+                    )
+                prepared_report_narrative = (
+                    self.report_service.prepare_narrative_outside_lock(projected_metrics)
+                )
+
             # 3. Atomic commit transaction: re-verify lease, freeze, cutoff, dedup, cursors, audit
             commit_now = self.clock.now_utc()
             with write_connection(self.db_path) as conn:
@@ -580,6 +627,7 @@ class FeedbackService:
 
                 any_applied = False
                 any_noop = False
+                applied_event_ids: list[str] = []
                 for entry in interp.entries:
                     cur_task = self.task_repository.get_by_id(entry.task_id, conn)
                     if cur_task is None or cur_task.task_date != latest_day.local_date:
@@ -686,27 +734,26 @@ class FeedbackService:
                             ),
                             conn,
                         )
-                        self.feedback_repository.insert_feedback_audit(
-                            FeedbackAuditEvent(
-                                inbound_id=claimed.id,
-                                schedule_id=latest_day.schedule_id,
-                                task_id=cur_task.id,
-                                local_date=latest_day.local_date,
-                                outcome=entry.outcome,
-                                feedback_note=norm_incoming_note or None,
-                                evidence_quote=entry.evidence_quote,
-                                source_internal_date_utc=claimed.provider_internal_date_utc,
-                                source_provider_message_id=claimed.provider_message_id,
-                                received_at_utc=claimed.discovered_at_utc,
-                                applied_at_utc=commit_now,
-                                event_disposition=FeedbackDisposition.APPLIED,
-                                before_status=cur_task.status.value,
-                                before_feedback=cur_task.feedback,
-                                after_status=updated_task.status.value,
-                                after_feedback=updated_task.feedback,
-                            ),
-                            conn,
+                        audit_ev = FeedbackAuditEvent(
+                            inbound_id=claimed.id,
+                            schedule_id=latest_day.schedule_id,
+                            task_id=cur_task.id,
+                            local_date=latest_day.local_date,
+                            outcome=entry.outcome,
+                            feedback_note=norm_incoming_note or None,
+                            evidence_quote=entry.evidence_quote,
+                            source_internal_date_utc=claimed.provider_internal_date_utc,
+                            source_provider_message_id=claimed.provider_message_id,
+                            received_at_utc=claimed.discovered_at_utc,
+                            applied_at_utc=commit_now,
+                            event_disposition=FeedbackDisposition.APPLIED,
+                            before_status=cur_task.status.value,
+                            before_feedback=cur_task.feedback,
+                            after_status=updated_task.status.value,
+                            after_feedback=updated_task.feedback,
                         )
+                        self.feedback_repository.insert_feedback_audit(audit_ev, conn)
+                        applied_event_ids.append(audit_ev.id)
                         any_applied = True
 
                 final_state = InboundState.APPLIED if any_applied else InboundState.NOOP
@@ -728,6 +775,21 @@ class FeedbackService:
                     lease_token=lease_token,
                     connection=conn,
                 )
+                if (
+                    any_applied
+                    and self.report_service is not None
+                    and latest_day.feature_level >= 6
+                ):
+                    created_ver = self.report_service.on_feedback_committed_in_txn(
+                        latest_day,
+                        now_utc=commit_now,
+                        trigger_inbound_id=claimed.id,
+                        feedback_event_ids=applied_event_ids,
+                        connection=conn,
+                        prepared_narrative=prepared_report_narrative,
+                    )
+                    if created_ver is not None:
+                        stats.reports_generated += 1
                 if any_applied:
                     stats.inbound_applied += 1
                 elif any_noop:

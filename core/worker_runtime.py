@@ -11,7 +11,7 @@ from uuid import uuid4
 from config import AutomationSettings
 from core.errors import ErrorCode, WorkerLeaseLostError
 from core.logging_utils import get_logger, log_event
-from database.connection import write_connection
+from database.connection import read_connection, write_connection
 from integrations.gmail_client import MailTransport
 from models.automation import (
     AutomationEvent,
@@ -22,6 +22,7 @@ from repositories.automation_repository import AutomationRepository
 from repositories.feedback_repository import FeedbackRepository
 from repositories.mail_repository import MailRepository
 from repositories.receipt_repository import ReceiptRepository
+from repositories.report_repository import ReportRepository
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
 from services.feedback_interpreter import FeedbackInterpreter
@@ -29,6 +30,8 @@ from services.feedback_service import FeedbackService
 from services.lifecycle_service import LifecycleService
 from services.outbox_service import OutboxService
 from services.reminder_service import ReminderService
+from services.report_narrator import ReportNarrator
+from services.report_service import ReportService
 from utils.clock import Clock, SystemClock
 
 _LOGGER = get_logger("productivity_agent.worker")
@@ -54,6 +57,7 @@ class WorkerTickResult:
     inbound_ambiguous: int = 0
     inbound_rejected: int = 0
     inbound_late: int = 0
+    reports_generated: int = 0
     auth_required: bool = False
     worker_status: WorkerStatus = WorkerStatus.IDLE
     last_error_code: str | None = None
@@ -75,7 +79,9 @@ class WorkerRuntime:
         schedule_repository: ScheduleRepository | None = None,
         receipt_repository: ReceiptRepository | None = None,
         feedback_repository: FeedbackRepository | None = None,
+        report_repository: ReportRepository | None = None,
         feedback_model: object | None = None,
+        report_model: object | None = None,
         owner_id: str | None = None,
     ):
         self.settings = settings
@@ -94,6 +100,9 @@ class WorkerRuntime:
             db_path=self.db_path
         )
         self.feedback_repository = feedback_repository or FeedbackRepository(
+            db_path=self.db_path
+        )
+        self.report_repository = report_repository or ReportRepository(
             db_path=self.db_path
         )
         self.lifecycle_service = LifecycleService(
@@ -115,6 +124,20 @@ class WorkerRuntime:
             clock=self.clock,
             db_path=self.db_path,
         )
+        self.report_service = ReportService(
+            automation_repository=self.automation_repository,
+            report_repository=self.report_repository,
+            task_repository=self.task_repository,
+            schedule_repository=self.schedule_repository,
+            mail_repository=self.mail_repository,
+            narrator=ReportNarrator(
+                model=report_model,
+                enabled=self.settings.report_llm_enabled,
+            ),
+            settings=self.settings,
+            clock=self.clock,
+            db_path=self.db_path,
+        )
         self.feedback_service = FeedbackService(
             automation_repository=self.automation_repository,
             feedback_repository=self.feedback_repository,
@@ -123,10 +146,12 @@ class WorkerRuntime:
             settings=self.settings,
             clock=self.clock,
             db_path=self.db_path,
+            report_service=self.report_service,
         )
         host = socket.gethostname() or "local"
         self.owner_id = owner_id or f"{host}-{os.getpid()}-{str(uuid4())[:8]}"
         self.fencing_token: int | None = None
+        self._last_cutoff_reports_generated: int = 0
 
     def _acquire_or_renew(self) -> int:
         now_utc = self.clock.now_utc()
@@ -155,6 +180,7 @@ class WorkerRuntime:
         candidate: AutomationEvent,
         *,
         fencing_token: int,
+        prepared_cutoff_narrative: Any | None = None,
     ) -> str:
         """Claim and execute one durable event inside a short write transaction.
 
@@ -324,6 +350,15 @@ class WorkerRuntime:
                     self.lifecycle_service.handle_day_cutoff(
                         day, now_utc=now_utc, connection=conn
                     )
+                    if day.feature_level >= 6:
+                        _, created_report = self.report_service.finalize_at_cutoff_in_txn(
+                            day,
+                            now_utc=now_utc,
+                            connection=conn,
+                            prepared_narrative=prepared_cutoff_narrative,
+                        )
+                        if created_report is not None:
+                            self._last_cutoff_reports_generated += 1
                     self.automation_repository.mark_event_done(
                         claimed.id,
                         lease_token=lease_token,
@@ -444,16 +479,47 @@ class WorkerRuntime:
                 result.inbound_ambiguous += fb_stats.inbound_ambiguous
                 result.inbound_rejected += fb_stats.inbound_rejected
                 result.inbound_late += fb_stats.inbound_late
+                result.reports_generated += fb_stats.reports_generated
                 if fb_stats.auth_required:
                     result.auth_required = True
                     result.last_error_code = fb_stats.last_error_code
                     result.last_error_detail = fb_stats.last_error_detail
 
-        # 4. Process due DAY_CUTOFF freeze events after feedback admission window
+        # 4. Generate initial reports after last_task_end and recover frozen unfinalized days
+        fencing_token = self._acquire_or_renew()
+        result.reports_generated += self.report_service.run_pending_report_generation(
+            owner_id=self.owner_id,
+            fencing_token=fencing_token,
+        )
+
+        # 5. Process due DAY_CUTOFF freeze events after feedback admission window
         if cutoff_events:
             fencing_token = self._acquire_or_renew()
             for ev in cutoff_events:
-                outcome = self._process_single_event(ev, fencing_token=fencing_token)
+                prepared_cutoff = None
+                if self.report_service.effective_report_llm_enabled():
+                    with read_connection(self.db_path) as rconn:
+                        c_day = self.automation_repository.get_day_by_schedule_id(
+                            ev.schedule_id, rconn
+                        )
+                        if c_day is not None and c_day.feature_level >= 6:
+                            c_metrics, _, _ = (
+                                self.report_service.compute_day_metrics_and_digest(
+                                    c_day, rconn
+                                )
+                            )
+                            prepared_cutoff = (
+                                self.report_service.prepare_narrative_outside_lock(
+                                    c_metrics
+                                )
+                            )
+                self._last_cutoff_reports_generated = 0
+                outcome = self._process_single_event(
+                    ev,
+                    fencing_token=fencing_token,
+                    prepared_cutoff_narrative=prepared_cutoff,
+                )
+                result.reports_generated += self._last_cutoff_reports_generated
                 if outcome == "done":
                     result.events_processed += 1
                 elif outcome == "skipped":
@@ -461,7 +527,7 @@ class WorkerRuntime:
                 else:
                     result.events_failed += 1
 
-        # 5. Flush due outbox rows (unless auth already blocked)
+        # 6. Flush due outbox rows (ordered DAILY_REPORT versions, no blind resends)
         if not result.auth_required:
             fencing_token = self._acquire_or_renew()
             flush_stats = self.outbox_service.flush_due_outbox(

@@ -164,3 +164,20 @@ class UpdatePlanningStateInput(BaseModel):
         if value is None or value == 0:
             return 0
         return validate_duration_minutes(value)
+
+
+class GetDailyStatisticsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class GetDailyReportInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Optional report version number (pass 0 for the latest generated or "
+            "finalized report version)."
+        ),
+    )

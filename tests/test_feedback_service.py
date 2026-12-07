@@ -29,6 +29,7 @@ def _settings(db_path, *, email_llm_enabled: bool = False) -> AutomationSettings
         timezone_name="Asia/Kolkata",
         automation_enabled=True,
         mail_transport="fake",
+        feature_level=5,
         gmail_account="agent@local.test",
         recipient_email="user@local.test",
         email_llm_enabled=email_llm_enabled,
@@ -330,11 +331,13 @@ def test_level4_day_never_processes_feedback_and_no_report_tables(temp_db_path):
     assert res.inbound_applied == 0
     assert services.task_repository.get_by_id(t1.id).status != TaskStatus.COMPLETED
 
-    # Verify v3 schema still has no Phase 6 report tables
+    # Verify level-4 day produces zero daily_reports rows
     raw = sqlite3.connect(str(temp_db_path))
     try:
-        tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert "daily_reports" not in tables
-        assert "report_versions" not in tables
+        cnt = raw.execute(
+            "SELECT COUNT(*) FROM daily_reports WHERE schedule_id = ?",
+            (confirmed.id,),
+        ).fetchone()[0]
+        assert cnt == 0
     finally:
         raw.close()

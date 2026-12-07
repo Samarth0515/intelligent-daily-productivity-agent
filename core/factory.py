@@ -15,12 +15,15 @@ from repositories.feedback_repository import FeedbackRepository
 from repositories.mail_repository import MailRepository
 from repositories.planning_repository import PlanningRepository
 from repositories.receipt_repository import ReceiptRepository
+from repositories.report_repository import ReportRepository
 from repositories.schedule_repository import ScheduleRepository
 from repositories.task_repository import TaskRepository
 from services.automation_service import AutomationService
 from services.feedback_interpreter import FeedbackInterpreter
 from services.feedback_service import FeedbackService
 from services.outbox_service import OutboxService
+from services.report_narrator import ReportNarrator
+from services.report_service import ReportService
 from services.schedule_service import ScheduleService
 from services.scheduling_engine import SchedulingEngine
 from services.task_service import TaskService
@@ -37,11 +40,13 @@ class AppServices:
     automation_repository: AutomationRepository
     mail_repository: MailRepository
     feedback_repository: FeedbackRepository
+    report_repository: ReportRepository
     task_service: TaskService
     schedule_service: ScheduleService
     automation_service: AutomationService
     outbox_service: OutboxService
     feedback_service: FeedbackService
+    report_service: ReportService
     automation_settings: AutomationSettings
 
 
@@ -81,6 +86,7 @@ def create_app_services(
     auto_repo = AutomationRepository(db_path=resolved_db)
     mail_repo = MailRepository(db_path=resolved_db)
     feedback_repo = FeedbackRepository(db_path=resolved_db)
+    report_repo = ReportRepository(db_path=resolved_db)
     engine = SchedulingEngine()
 
     automation_service = AutomationService(
@@ -89,6 +95,7 @@ def create_app_services(
         schedule_repository=sched_repo,
         receipt_repository=receipt_repo,
         feedback_repository=feedback_repo,
+        report_repository=report_repo,
         settings=automation_settings,
         clock=effective_clock,
         db_path=resolved_db,
@@ -101,6 +108,17 @@ def create_app_services(
         clock=effective_clock,
         db_path=resolved_db,
     )
+    report_service = ReportService(
+        automation_repository=auto_repo,
+        report_repository=report_repo,
+        task_repository=task_repo,
+        schedule_repository=sched_repo,
+        mail_repository=mail_repo,
+        narrator=ReportNarrator(enabled=effective_settings.report_llm_enabled),
+        settings=automation_settings,
+        clock=effective_clock,
+        db_path=resolved_db,
+    )
     feedback_service = FeedbackService(
         automation_repository=auto_repo,
         feedback_repository=feedback_repo,
@@ -109,6 +127,7 @@ def create_app_services(
         settings=automation_settings,
         clock=effective_clock,
         db_path=resolved_db,
+        report_service=report_service,
     )
     task_service = TaskService(
         repository=task_repo,
@@ -140,11 +159,13 @@ def create_app_services(
         automation_repository=auto_repo,
         mail_repository=mail_repo,
         feedback_repository=feedback_repo,
+        report_repository=report_repo,
         task_service=task_service,
         schedule_service=schedule_service,
         automation_service=automation_service,
         outbox_service=outbox_service,
         feedback_service=feedback_service,
+        report_service=report_service,
         automation_settings=effective_settings,
     )
 
@@ -157,6 +178,7 @@ def create_worker_runtime(
     settings: AutomationSettings | None = None,
     mail_transport: MailTransport | None = None,
     feedback_model: object | None = None,
+    report_model: object | None = None,
     owner_id: str | None = None,
 ) -> WorkerRuntime:
     effective_settings = settings or AutomationSettings.from_env(db_path=db_path)
@@ -173,5 +195,6 @@ def create_worker_runtime(
         clock=effective_clock,
         mail_transport=transport,
         feedback_model=feedback_model,
+        report_model=report_model,
         owner_id=owner_id,
     )

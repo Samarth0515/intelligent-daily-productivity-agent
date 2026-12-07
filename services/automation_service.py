@@ -36,6 +36,7 @@ from repositories.automation_repository import AutomationRepository
 from repositories.feedback_repository import FeedbackRepository
 from repositories.mail_repository import MailRepository
 from repositories.receipt_repository import ReceiptRepository, canonical_request_hash
+from repositories.report_repository import ReportRepository
 from repositories.schedule_repository import ScheduleRepository
 from utils.clock import Clock, SystemClock, day_cutoff_utc, local_date_time_to_utc
 
@@ -49,6 +50,7 @@ class AutomationService:
         schedule_repository: ScheduleRepository | None = None,
         receipt_repository: ReceiptRepository | None = None,
         feedback_repository: FeedbackRepository | None = None,
+        report_repository: ReportRepository | None = None,
         settings: AutomationSettings | None = None,
         clock: Clock | None = None,
         db_path: Path | str | None = None,
@@ -67,6 +69,9 @@ class AutomationService:
             db_path=self.db_path
         )
         self.feedback_repository = feedback_repository or FeedbackRepository(
+            db_path=self.db_path
+        )
+        self.report_repository = report_repository or ReportRepository(
             db_path=self.db_path
         )
         self.clock = clock or SystemClock()
@@ -360,9 +365,25 @@ class AutomationService:
                 else []
             )
             db_llm_consent = self.feedback_repository.get_email_llm_consent(conn)
+            daily_report = (
+                self.report_repository.get_daily_report(day.schedule_id, conn)
+                if day is not None
+                else None
+            )
+            report_versions = (
+                self.report_repository.list_versions(day.schedule_id, conn)
+                if day is not None
+                else []
+            )
+            db_report_llm_consent = self.report_repository.get_report_llm_consent(conn)
 
         effective_llm_consent = (
             db_llm_consent if db_llm_consent is not None else settings.email_llm_enabled
+        )
+        effective_report_llm_consent = (
+            db_report_llm_consent
+            if db_report_llm_consent is not None
+            else settings.report_llm_enabled
         )
 
         mismatches: list[str] = []
@@ -413,4 +434,8 @@ class AutomationService:
             "feedback_events": feedback_events,
             "email_llm_consent_db": db_llm_consent,
             "email_llm_enabled_effective": effective_llm_consent,
+            "daily_report": daily_report,
+            "report_versions": report_versions,
+            "report_llm_consent_db": db_report_llm_consent,
+            "report_llm_enabled_effective": effective_report_llm_consent,
         }

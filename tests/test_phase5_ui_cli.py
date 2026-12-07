@@ -25,7 +25,8 @@ def test_planning_agent_has_zero_feedback_or_email_tools(app_services, fixed_clo
         clock=fixed_clock,
     )
     tool_names = set(agent.tool_registry.keys())
-    assert len(tool_names) == 10
+    assert len(tool_names) == 12
+    assert {"get_daily_statistics", "get_daily_report"}.issubset(tool_names)
     assert not any(
         bad in name
         for name in tool_names

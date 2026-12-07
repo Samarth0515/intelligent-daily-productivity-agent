@@ -31,6 +31,7 @@ def _enabled_settings(db_path) -> AutomationSettings:
         timezone_name="Asia/Kolkata",
         automation_enabled=True,
         mail_transport="fake",
+        feature_level=4,
         gmail_account="agent@local.test",
         recipient_email="user@local.test",
     )
